@@ -52,6 +52,13 @@ function getString(value: unknown, maxLength = 1000): string | null {
   return result && result.length <= maxLength ? result : null
 }
 
+/** Non-critical metadata is truncated, never a reason to reject (and lose) a customer message. */
+function lenientString(value: unknown, maxLength: number): string | null {
+  if (typeof value !== 'string') return null
+  const result = value.trim().slice(0, maxLength)
+  return result || null
+}
+
 function getOptionalBoolean(value: unknown, fieldName: string): boolean | null {
   if (value === undefined || value === null) return null
   if (typeof value !== 'boolean') throw new Error(`Invalid ${fieldName}`)
@@ -232,23 +239,12 @@ export async function POST(req: Request) {
     return errorResponse('Message text exceeds the 10,000 character limit', 400)
   }
 
-  const profileName =
-    payload.profileName == null ? null : getString(payload.profileName, 150)
-  if (payload.profileName != null && !profileName) {
-    return errorResponse('Invalid WhatsApp profile name', 400)
-  }
+  const profileName = lenientString(payload.profileName, 150)
 
   // 6. Validate attachment metadata without rejecting new valid MIME types.
+  // A malformed MIME type or over-long file name must not drop the message.
   const mediaMimeType = normalizeMimeType(payload.mediaMimeType)
-  if (payload.mediaMimeType != null && !mediaMimeType) {
-    return errorResponse('Invalid media MIME type', 400)
-  }
-
-  const mediaFileName =
-    payload.mediaFileName == null ? null : getString(payload.mediaFileName, 255)
-  if (payload.mediaFileName != null && !mediaFileName) {
-    return errorResponse('Invalid media file name', 400)
-  }
+  const mediaFileName = lenientString(payload.mediaFileName, 255)
 
   const mediaValidation = validateBase64(payload.mediaBase64)
   if (!mediaValidation.valid) {
@@ -257,29 +253,17 @@ export async function POST(req: Request) {
 
   const hasMedia = payload.mediaBase64 !== undefined && payload.mediaBase64 !== null
 
-  if (hasMedia && !mediaMimeType) {
-    return errorResponse(
-      'Media MIME type is required when media content is provided',
-      400,
-    )
-  }
-
   if (hasMedia && !MEDIA_MESSAGE_TYPES.has(messageType)) {
     return errorResponse('Media content does not match the message type', 400)
   }
 
-  const mediaDownloadError =
-    payload.mediaDownloadError == null
-      ? null
-      : getString(payload.mediaDownloadError, 300)
-
-  if (payload.mediaDownloadError != null && !mediaDownloadError) {
-    return errorResponse('Invalid media download error metadata', 400)
-  }
+  const mediaDownloadError = lenientString(payload.mediaDownloadError, 300)
 
   let isVoiceNote: boolean | null
   let isViewOnce: boolean | null
+  let isPlaceholder: boolean | null
   try {
+    isPlaceholder = getOptionalBoolean(payload.isPlaceholder, 'isPlaceholder')
     isVoiceNote = getOptionalBoolean(payload.isVoiceNote, 'isVoiceNote')
     isViewOnce = getOptionalBoolean(payload.isViewOnce, 'isViewOnce')
   } catch (error) {
@@ -309,7 +293,9 @@ export async function POST(req: Request) {
       timestamp: parsedTimestamp.toISOString(),
       messageType,
       text,
-      mediaMimeType,
+      mediaMimeType: hasMedia || mediaMimeType ? mediaMimeType : null,
+      mediaFileName,
+      isPlaceholder: isPlaceholder ?? false,
     })
 
     const duplicate =

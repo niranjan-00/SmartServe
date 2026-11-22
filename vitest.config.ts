@@ -3,7 +3,8 @@ import path from 'path'
 
 export default defineConfig({
   test: {
-    include: ['tests/unit/**/*.test.ts'],
+    include: ['tests/unit/**/*.test.ts', 'tests/integration/**/*.test.ts'],
+    testTimeout: 30000,
     environment: 'node',
   },
   resolve: {

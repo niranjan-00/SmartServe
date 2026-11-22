@@ -25,7 +25,7 @@ export const GET = withApi(async (req) => {
       take: pageSize,
       include: {
         customer: { select: { id: true, name: true, phoneNumber: true } },
-        messages: { orderBy: { createdAt: 'desc' }, take: 1, select: { content: true, createdAt: true, direction: true } },
+        messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1, select: { content: true, createdAt: true, direction: true } },
         _count: { select: { messages: true } },
         whatsapp: { select: { displayPhoneNumber: true, status: true } },
         whatsappAccount: { select: { id: true, label: true, phoneNumber: true, status: true } },

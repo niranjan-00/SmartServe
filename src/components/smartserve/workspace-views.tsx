@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Search,
   Send,
@@ -186,6 +186,43 @@ export function ConversationsView({
       cancelled = true
     }
   }, [activeId])
+
+  // Live refresh: new customer messages and bot replies appear without a manual
+  // reload. The database is the source of truth, so a light poll is enough.
+  useEffect(() => {
+    if (!activeId) return
+
+    const timer = setInterval(() => {
+      if (document.hidden) return
+
+      void loadList()
+
+      api
+        .get<{ conversation: { messages: MessageRow[] } }>(
+          `/api/conversations/${activeId}/messages`
+        )
+        .then((d) => {
+          const next = d.conversation.messages ?? []
+          setMessages((prev) => {
+            const same =
+              prev.length === next.length &&
+              prev.every(
+                (m, i) => m.id === next[i].id && m.status === next[i].status
+              )
+            return same ? prev : next
+          })
+        })
+        .catch(() => undefined)
+    }, 5000)
+
+    return () => clearInterval(timer)
+  }, [activeId, search])
+
+  // Keep the newest message in view.
+  const messagesEndRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ block: 'end' })
+  }, [messages.length, activeId])
 
   async function send() {
     if (!activeId || !reply.trim() || !conversationConnected) return
@@ -400,7 +437,7 @@ export function ConversationsView({
                           : 'customer-message'
                       }`}
                     >
-                      <span>{m.content}</span>
+                      <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{m.content}</span>
                       <time>
                         {formatDateTime(m.createdAt)}
                         {outbound
@@ -414,6 +451,7 @@ export function ConversationsView({
                     </div>
                   )
                 })}
+                <div ref={messagesEndRef} />
               </div>
 
               {error && (

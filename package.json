@@ -19,7 +19,8 @@
     "postinstall": "prisma generate",
     "whatsapp:worker": "tsx mini-services/baileys-worker/index.ts",
     "start:whatsapp-worker": "tsx mini-services/baileys-worker/index.ts",
-    "db:migrate:baileys": "node scripts/apply-turso-baileys-migration.mjs"
+    "db:migrate:baileys": "node scripts/apply-turso-baileys-migration.mjs",
+    "db:migrate:turso": "node scripts/apply-turso-baileys-migration.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",

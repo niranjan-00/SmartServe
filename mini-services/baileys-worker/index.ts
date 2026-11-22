@@ -410,7 +410,10 @@ function unwrapMessage(message: any): any {
       current.viewOnceMessageV2?.message ||
       current.viewOnceMessageV2Extension?.message ||
       current.documentWithCaptionMessage?.message ||
-      current.deviceSentMessage?.message
+      current.deviceSentMessage?.message ||
+      current.groupMentionedMessage?.message ||
+      current.botInvokeMessage?.message ||
+      current.lottieStickerMessage?.message
 
     if (!wrapper) break
 
@@ -420,7 +423,29 @@ function unwrapMessage(message: any): any {
   return current
 }
 
+/**
+ * Protocol / housekeeping payloads that are not something a customer wrote
+ * (key distribution, reactions, edits, revokes, context-only envelopes).
+ */
+const NON_CONTENT_KEYS = new Set([
+  'messageContextInfo',
+  'senderKeyDistributionMessage',
+  'protocolMessage',
+  'reactionMessage',
+  'encReactionMessage',
+  'editedMessage',
+  'keepInChatMessage',
+  'pinInChatMessage',
+])
+
+function hasCustomerContent(message: any): boolean {
+  const m = unwrapMessage(message)
+  return Object.keys(m || {}).some((key) => !NON_CONTENT_KEYS.has(key))
+}
+
 type ExtractedMessage = {
+  /** True when text is a generated placeholder, not something the customer typed. */
+  isPlaceholder: boolean
   text: string
   type: string
   mimeType: string | null
@@ -438,6 +463,7 @@ function messageText(message: any): ExtractedMessage {
   let fileName: string | null = null
   let mediaNode: any | null = null
   let isVoiceNote = false
+  let isPlaceholder = false
 
   const isViewOnce = Boolean(
     message?.message?.viewOnceMessage ||
@@ -603,20 +629,25 @@ function messageText(message: any): ExtractedMessage {
     text = '[Customer responded to a WhatsApp poll]'
   }
 
-  // Never silently create an empty TEXT message.
-  if (!text) {
-    const keys = Object.keys(m || {})
+  // Media without a caption is a real message with no text: leave text empty
+  // (the service stores "[image attachment received]" and replies contextually).
+  // Anything else we cannot read is flagged as a placeholder so it is stored
+  // for staff but never treated as customer text by the bot.
+  if (!text && !mediaNode) {
+    const keys = Object.keys(m || {}).filter((key) => !NON_CONTENT_KEYS.has(key))
 
     if (type === 'TEXT') {
       type = 'INTERACTIVE'
     }
 
+    isPlaceholder = true
     text = keys.length
       ? `[WhatsApp message received: ${keys.join(', ')}]`
       : '[WhatsApp message could not be decoded]'
   }
 
   return {
+    isPlaceholder,
     text: String(text).trim().slice(0, MAX_TEXT_LENGTH),
     type,
     mimeType,
@@ -847,6 +878,8 @@ async function resolveCustomerJid(
 // SMARTSERVE INBOUND FORWARDING
 // ============================================================
 
+class PermanentForwardError extends Error {}
+
 async function notifyInbound(
   payload: Record<string, unknown>,
 ): Promise<void> {
@@ -899,8 +932,13 @@ async function notifyInbound(
         response.status < 500 &&
         response.status !== 408 &&
         response.status !== 429
-      ) break
+      ) {
+        throw new PermanentForwardError(
+          `Inbound endpoint rejected the message (${response.status}): ${responseText.slice(0, 300)}`,
+        )
+      }
     } catch (error) {
+      if (error instanceof PermanentForwardError) throw error
       lastError = error instanceof Error ? error : new Error('Inbound forwarding failed')
 
       logger.error(
@@ -955,6 +993,23 @@ async function processIncomingMessage(
     remoteJid.endsWith('@newsletter')
   ) return
 
+  // Messages that failed to decrypt arrive as a stub with no content. Baileys
+  // asks the sender to retry and re-emits the SAME id once it can decrypt, so
+  // forwarding a fake "could not be decoded" text here would both pollute the
+  // conversation and trigger a bogus bot reply.
+  if (!message.message) {
+    logger.warn(
+      { accountId, messageId, stubType: message.messageStubType, stubParams: message.messageStubParameters },
+      'Message has no decrypted content yet; waiting for sender retry',
+    )
+    return
+  }
+
+  if (!hasCustomerContent(message)) {
+    logger.debug({ accountId, messageId }, 'Ignoring protocol/reaction message')
+    return
+  }
+
   const customerJid = await resolveCustomerJid(sock, message, remoteJid)
 
   if (!customerJid) {
@@ -1001,6 +1056,7 @@ async function processIncomingMessage(
     mediaDownloadError: media.mediaDownloadError,
     isVoiceNote: extracted.isVoiceNote,
     isViewOnce: extracted.isViewOnce,
+    isPlaceholder: extracted.isPlaceholder,
   }
 
   logger.info(
@@ -1085,6 +1141,9 @@ function enqueueIncomingMessage(
             'Incoming message processing failed',
           )
 
+          // A validation rejection will never succeed on retry.
+          if (error instanceof PermanentForwardError) break
+
           if (attempt < maxProcessingAttempts - 1) {
             await sleep(Math.min(2000 * Math.pow(2, attempt), 15000))
           }
@@ -1168,7 +1227,22 @@ async function startSession(
       markOnlineOnConnect: false,
       syncFullHistory: false,
 
-      getMessage: async () => undefined,
+      // Needed so WhatsApp can re-request an outbound message the customer's
+      // device failed to decrypt (otherwise the customer sees "waiting for this message").
+      getMessage: async (key: any) => {
+        try {
+          if (!key?.id) return undefined
+          const row = await db.message.findUnique({
+            where: { whatsappMessageId: key.id },
+            select: { content: true, direction: true },
+          })
+          return row && row.direction === 'OUTBOUND' && row.content
+            ? { conversation: row.content }
+            : undefined
+        } catch {
+          return undefined
+        }
+      },
     })
 
     sockets.set(accountId, sock)
@@ -1326,7 +1400,10 @@ async function startSession(
     sock.ev.on(
       'messages.upsert',
       ({ messages, type }: any) => {
-        if (type !== 'notify') return
+        // 'notify' = live messages. 'append' can carry messages that arrived while
+        // the socket was reconnecting; accept those only when recent. The server
+        // de-duplicates by message id, so overlap is harmless.
+        if (type !== 'notify' && type !== 'append') return
 
         if (
           !Array.isArray(messages) ||
@@ -1345,6 +1422,11 @@ async function startSession(
         )
 
         for (const message of messages) {
+          if (type === 'append') {
+            const ts = Number(message?.messageTimestamp || 0)
+            if (!ts || Date.now() / 1000 - ts > 10 * 60) continue
+          }
+
           if (
             !message?.key?.id ||
             !message?.key?.remoteJid

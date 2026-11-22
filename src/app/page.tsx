@@ -285,8 +285,9 @@ export default function Page() {
       }>(`/api/complaints?${params.toString()}`)
 
       setListRows(data)
-    } catch {
-      // Preserve previous rows when the request fails.
+    } catch (err) {
+      // Preserve previous rows when the request fails, but do not hide the failure.
+      console.error('Could not load complaints:', err)
     } finally {
       setListLoading(false)
     }

@@ -13,7 +13,7 @@ import { recordAudit } from '@/server/audit'
 import { emitToOrganization } from '@/server/realtime'
 import { createLogger } from '@/server/logger'
 import { computeSlaDueAt, getSlaPolicies, computeSlaState } from './sla-service'
-import { suggestResolution } from './ai'
+import { suggestResolution, ruleProvider } from './ai'
 import type { AuthContext } from '@/server/authz'
 
 const log = createLogger('complaint')
@@ -124,6 +124,10 @@ async function createComplaintInternal(core: CreateComplaintCore) {
   const complaint = await db.$transaction(async (tx) => {
     const ticketNumber = await nextTicketNumber(tx as never)
     return tx.complaint.create({
+      include: {
+        category: { select: { id: true, name: true } },
+        location: { select: { id: true, name: true } },
+      },
       data: {
         ticketNumber,
         organizationId: core.organizationId,
@@ -229,7 +233,9 @@ export const complaintService = {
     if (!description) throw ApiError.badRequest('Complaint description is required')
     if (description.length > 10000) throw ApiError.badRequest('Complaint description is too long')
     if (!locationName) throw ApiError.badRequest('Complaint location is required')
-    if (locationName.length > 100) throw ApiError.badRequest('Complaint location is too long')
+    // Never fail ticket creation over a long location: keep a short name; the full
+    // text is preserved in the complaint description by the caller.
+    const shortLocation = locationName.replace(/\s+/g, ' ').slice(0, 100)
 
     // Verify that the conversation and customer belong to the same tenant.
     const conversation = await db.conversation.findFirst({
@@ -252,6 +258,10 @@ export const complaintService = {
     if (sourceMessageId) {
       const existingByMessage = await db.complaint.findUnique({
         where: { sourceMessageId },
+        include: {
+          category: { select: { id: true, name: true } },
+          location: { select: { id: true, name: true } },
+        },
       })
 
       if (existingByMessage) {
@@ -299,7 +309,7 @@ export const complaintService = {
       const existingLocation = await db.location.findFirst({
         where: {
           organizationId,
-          name: { equals: locationName },
+          name: { equals: shortLocation },
         },
         select: { id: true },
       })
@@ -307,20 +317,54 @@ export const complaintService = {
       if (existingLocation) {
         locationId = existingLocation.id
       } else {
-        const createdLocation = await db.location.create({
-          data: {
-            organizationId,
-            name: locationName.slice(0, 100),
-          },
-          select: { id: true },
-        })
-        locationId = createdLocation.id
+        try {
+          const createdLocation = await db.location.create({
+            data: { organizationId, name: shortLocation },
+            select: { id: true },
+          })
+          locationId = createdLocation.id
+        } catch {
+          // Concurrent insert of the same name: use the winner's row.
+          const again = await db.location.findFirst({
+            where: { organizationId, name: shortLocation },
+            select: { id: true },
+          })
+          locationId = again?.id ?? null
+        }
       }
     } catch (error) {
       // Location is supplementary; preserve complaint intake even if a
       // concurrent location insert or location-table issue occurs.
       log.warn('complaint.bot.location_resolution_failed', {
         organizationId,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+
+    // Deterministic, free classification so the ticket has a category, department
+    // and priority immediately. The async AI job may refine it afterwards.
+    let categoryId: string | null = null
+    let departmentId: string | null = null
+    let priority: Priority = 'MEDIUM'
+    try {
+      const [cats, depts, locs] = await Promise.all([
+        db.category.findMany({ where: { organizationId, status: 'ACTIVE' }, select: { id: true, name: true, departmentId: true } }),
+        db.department.findMany({ where: { organizationId }, select: { id: true, name: true } }),
+        db.location.findMany({ where: { organizationId }, select: { name: true }, take: 200 }),
+      ])
+      const result = ruleProvider.classifyComplaint({
+        text: description,
+        categories: cats.map((c) => c.name),
+        departments: depts.map((d) => d.name),
+        locations: locs.map((l) => l.name),
+      })
+      const cat = result.category ? cats.find((c) => c.name.toLowerCase() === result.category!.toLowerCase()) : null
+      const dept = result.department ? depts.find((d) => d.name.toLowerCase() === result.department!.toLowerCase()) : null
+      categoryId = cat?.id ?? null
+      departmentId = dept?.id ?? cat?.departmentId ?? null
+      if (isPriority(result.priority)) priority = result.priority
+    } catch (error) {
+      log.warn('complaint.bot.classification_failed', {
         message: error instanceof Error ? error.message : String(error),
       })
     }
@@ -333,9 +377,11 @@ export const complaintService = {
         title: firstLine,
         description,
         locationId,
+        categoryId,
+        departmentId,
         sourceMessageId,
         source: 'WHATSAPP',
-        priority: 'MEDIUM',
+        priority,
       })
 
       // The bot flow reply confirms the ticket; do not send a second message here.
@@ -353,6 +399,10 @@ export const complaintService = {
       if (sourceMessageId && isUniqueConflict) {
         const existingByMessage = await db.complaint.findUnique({
           where: { sourceMessageId },
+          include: {
+            category: { select: { id: true, name: true } },
+            location: { select: { id: true, name: true } },
+          },
         })
 
         if (

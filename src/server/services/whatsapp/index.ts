@@ -23,7 +23,11 @@ import {
   buildSimulatedWebhook,
 } from './dev-provider'
 import { WahaWhatsAppProvider } from './waha-provider'
-import { handleCustomerMessage } from './bot'
+import {
+  handleCustomerMessage,
+  handleCustomerAttachment,
+  type BotReply,
+} from './bot'
 import { callBaileysWorker } from './baileys-client'
 
 const log = createLogger('whatsapp')
@@ -96,7 +100,10 @@ function isPrismaUniqueError(error: unknown): boolean {
 }
 
 function normalizeMessageType(value?: string): string {
-  const type = (value || 'TEXT').toUpperCase()
+  let type = (value || 'TEXT').toUpperCase()
+
+  // Voice notes are audio; the stored value set has no separate VOICE_NOTE.
+  if (type === 'VOICE_NOTE') type = 'AUDIO'
 
   const supported = new Set([
     'TEXT',
@@ -118,6 +125,7 @@ function normalizeMessageType(value?: string): string {
 function buildMessageContent(
   text: string | undefined,
   messageType: string,
+  fileName?: string | null,
 ): string {
   const cleanText = text?.trim()
 
@@ -129,7 +137,28 @@ function buildMessageContent(
     return '[Empty message received]'
   }
 
-  return `[${messageType.toLowerCase()} attachment received]`
+  const label = messageType.toLowerCase()
+  return fileName
+    ? `[${label} received: ${fileName.slice(0, 120)}]`
+    : `[${label} attachment received]`
+}
+
+/** Text the worker generates when it cannot decode a message. Never bot input. */
+const PLACEHOLDER_TEXT = /^\[(?:WhatsApp message (?:could not be decoded|received:[^\]]*)|Empty message received)\]$/i
+
+/** Events currently being processed in this process (guards simultaneous duplicate posts). */
+const inFlightInbound = new Set<string>()
+
+/** Monotonic timestamp so an outbound message always sorts after the latest message. */
+async function nextMessageTimestamp(conversationId: string): Promise<Date> {
+  const latest = await db.message.findFirst({
+    where: { conversationId },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  })
+  const now = Date.now()
+  const floor = latest ? latest.createdAt.getTime() + 1 : 0
+  return new Date(Math.max(now, floor))
 }
 
 async function emitMessageCreated(
@@ -754,6 +783,7 @@ async function handleInboundMessage(
       customerId: result.customer.id,
       customerName: result.customer.name,
       text: inbound.text,
+      whatsappMessageId: inbound.whatsappMessageId,
     })
   } else if (inbound.mediaId || messageType !== 'TEXT') {
     await sendBotReply(
@@ -779,6 +809,9 @@ export async function processBaileysInbound(input: {
   messageType?: string
   text?: string
   mediaMimeType?: string | null
+  mediaFileName?: string | null
+  /** True when the worker could not decode the message (text is a placeholder). */
+  isPlaceholder?: boolean
 }) {
   if (
     !input.accountId?.trim() ||
@@ -809,7 +842,7 @@ export async function processBaileysInbound(input: {
     eventType: 'message',
   })
 
-  if (!shouldProcess) {
+  if (!shouldProcess || inFlightInbound.has(eventId)) {
     return {
       accepted: true,
       duplicate: true,
@@ -818,20 +851,30 @@ export async function processBaileysInbound(input: {
     }
   }
 
-  const safeTimestamp = safeDate(input.timestamp)
+  inFlightInbound.add(eventId)
+
+  // Never store a timestamp in the future: it would sort customer messages after our reply.
+  const safeTimestamp = new Date(
+    Math.min(safeDate(input.timestamp).getTime(), Date.now()),
+  )
   const messageType = normalizeMessageType(input.messageType)
 
-  const actualText = input.text?.trim() || ''
+  const isPlaceholder =
+    input.isPlaceholder === true ||
+    PLACEHOLDER_TEXT.test(input.text?.trim() || '')
 
-  const content = buildMessageContent(
-    actualText,
-    messageType,
-  )
+  // Placeholder text is stored (so staff can see something arrived) but is
+  // never treated as something the customer typed.
+  const actualText = isPlaceholder ? '' : input.text?.trim() || ''
+
+  const content = isPlaceholder
+    ? (input.text?.trim() || '[Unsupported WhatsApp message]').slice(0, MAX_MESSAGE_LENGTH)
+    : buildMessageContent(actualText, messageType, input.mediaFileName)
 
   try {
     let result: {
       conversation: { id: string }
-      message: { id: string }
+      message: { id: string; createdAt: Date }
       customer: { id: string; name: string | null }
     }
 
@@ -873,7 +916,10 @@ export async function processBaileysInbound(input: {
                 id: existing.id,
               },
               data: {
-                lastMessageAt: safeTimestamp,
+                lastMessageAt:
+                  existing.lastMessageAt && existing.lastMessageAt > safeTimestamp
+                    ? existing.lastMessageAt
+                    : safeTimestamp,
               },
             })
           : await tx.conversation.create({
@@ -970,22 +1016,46 @@ export async function processBaileysInbound(input: {
     // Do not mark the event processed yet.
     // If the bot fails, the worker can retry this event.
 
-    if (actualText) {
-      await processBotMessage({
-        organizationId: account.organizationId,
-        conversationId: result.conversation.id,
-        customerId: result.customer.id,
-        customerName: result.customer.name,
-        text: actualText,
-      })
-    } else if (messageType !== 'TEXT') {
-      await sendBotReply(
-        account.organizationId,
-        result.conversation.id,
-        `Thank you. We have received your ${messageType.toLowerCase()} attachment.
+    const replyKey = `BAILEYS_REPLY:${account.id}:${input.whatsappMessageId}`
 
-Please describe what you need help with so I can assist you.`,
-      )
+    // A reply for this exact inbound message was already delivered by an
+    // earlier attempt: do not run the bot or send anything again.
+    const alreadyReplied = await db.webhookEvent.findUnique({
+      where: { eventId: replyKey },
+      select: { id: true },
+    })
+
+    if (!alreadyReplied) {
+      if (actualText) {
+        await processBotMessage({
+          organizationId: account.organizationId,
+          conversationId: result.conversation.id,
+          customerId: result.customer.id,
+          customerName: result.customer.name,
+          text: actualText,
+          whatsappMessageId: input.whatsappMessageId,
+          replyKey,
+          inboundCreatedAt: result.message.createdAt,
+        })
+      } else if (isPlaceholder || messageType !== 'TEXT') {
+        const reply = await handleCustomerAttachment({
+          organizationId: account.organizationId,
+          conversationId: result.conversation.id,
+          customerId: result.customer.id,
+          messageType,
+          whatsappMessageId: input.whatsappMessageId,
+          unsupported: isPlaceholder,
+        })
+        if (reply) {
+          await deliverBotReply(
+            account.organizationId,
+            result.conversation.id,
+            reply,
+            replyKey,
+            result.message.createdAt,
+          )
+        }
+      }
     }
 
     // Only acknowledge successful processing after bot handling.
@@ -1006,6 +1076,7 @@ Please describe what you need help with so I can assist you.`,
       messageId: result.message.id,
     }
   } catch (error) {
+    inFlightInbound.delete(eventId)
     log.error('baileys.inbound_failed', {
       accountId: account.id,
       messageId: input.whatsappMessageId,
@@ -1027,6 +1098,8 @@ Please describe what you need help with so I can assist you.`,
     // Returning success here would permanently lose retry opportunities.
 
     throw error
+  } finally {
+    inFlightInbound.delete(eventId)
   }
 }
 
@@ -1040,6 +1113,9 @@ async function processBotMessage(params: {
   customerId: string
   customerName: string | null
   text: string
+  whatsappMessageId?: string | null
+  replyKey?: string
+  inboundCreatedAt?: Date
 }): Promise<void> {
   const text = params.text.trim()
 
@@ -1057,6 +1133,7 @@ async function processBotMessage(params: {
       customerId: params.customerId,
       customerName: params.customerName,
       text,
+      whatsappMessageId: params.whatsappMessageId ?? null,
     })
 
     if (!reply?.text?.trim()) {
@@ -1065,10 +1142,12 @@ async function processBotMessage(params: {
       )
     }
 
-    await sendBotReply(
+    await deliverBotReply(
       params.organizationId,
       params.conversationId,
-      reply.text,
+      reply,
+      params.replyKey,
+      params.inboundCreatedAt,
     )
 
     log.info('whatsapp.bot_reply_processed', {
@@ -1090,9 +1169,79 @@ async function processBotMessage(params: {
   }
 }
 
+/**
+ * Send a bot reply and, only after it was delivered, record a marker so a retry
+ * of the same inbound message can never send it twice.
+ */
+async function deliverBotReply(
+  organizationId: string,
+  conversationId: string,
+  reply: BotReply,
+  replyKey?: string,
+  inboundCreatedAt?: Date,
+): Promise<void> {
+  await sendBotReply(organizationId, conversationId, reply.text, inboundCreatedAt)
+
+  if (replyKey) {
+    try {
+      await db.webhookEvent.create({
+        data: {
+          provider: 'BAILEYS',
+          eventId: replyKey,
+          eventType: 'bot_reply',
+          processed: true,
+          processedAt: new Date(),
+        },
+      })
+    } catch (error) {
+      if (!isPrismaUniqueError(error)) throw error
+    }
+  }
+}
+
 // -----------------------------------------------------------------------------
 // OUTBOUND MESSAGE ROUTING
 // -----------------------------------------------------------------------------
+
+async function createOutboundRecord(
+  params: {
+    organizationId: string
+    conversationId: string
+    senderType?: 'BOT' | 'STAFF' | 'SYSTEM'
+    senderId?: string
+    retryAfter?: Date
+  },
+  text: string,
+) {
+  if (params.retryAfter) {
+    const previous = await db.message.findFirst({
+      where: {
+        conversationId: params.conversationId,
+        direction: 'OUTBOUND',
+        senderType: params.senderType ?? 'SYSTEM',
+        status: 'FAILED',
+        content: text,
+        createdAt: { gte: params.retryAfter },
+      },
+      orderBy: { createdAt: 'desc' },
+    })
+    if (previous) return previous
+  }
+
+  return db.message.create({
+    data: {
+      organizationId: params.organizationId,
+      conversationId: params.conversationId,
+      senderType: params.senderType ?? 'SYSTEM',
+      senderId: params.senderId,
+      messageType: 'TEXT',
+      content: text,
+      direction: 'OUTBOUND',
+      status: 'FAILED',
+      createdAt: await nextMessageTimestamp(params.conversationId),
+    },
+  })
+}
 
 export async function sendOutbound(params: {
   organizationId: string
@@ -1101,6 +1250,8 @@ export async function sendOutbound(params: {
   text: string
   senderType?: 'BOT' | 'STAFF' | 'SYSTEM'
   senderId?: string
+  /** Bot replies: reuse a FAILED record created after this time instead of adding another. */
+  retryAfter?: Date
 }): Promise<{
   ok: boolean
   messageId?: string
@@ -1190,18 +1341,7 @@ export async function sendOutbound(params: {
       },
     })
 
-    const record = await db.message.create({
-      data: {
-        organizationId: params.organizationId,
-        conversationId: params.conversationId,
-        senderType: params.senderType ?? 'SYSTEM',
-        senderId: params.senderId,
-        messageType: 'TEXT',
-        content: text,
-        direction: 'OUTBOUND',
-        status: 'FAILED',
-      },
-    })
+    const record = await createOutboundRecord(params, text)
 
     if (!account || account.status !== 'CONNECTED') {
       await emitMessageCreated(
@@ -1300,18 +1440,7 @@ export async function sendOutbound(params: {
 
   const conn = await getConnection(params.organizationId)
 
-  const record = await db.message.create({
-    data: {
-      organizationId: params.organizationId,
-      conversationId: params.conversationId,
-      senderType: params.senderType ?? 'SYSTEM',
-      senderId: params.senderId,
-      messageType: 'TEXT',
-      content: text,
-      direction: 'OUTBOUND',
-      status: 'FAILED',
-    },
-  })
+  const record = await createOutboundRecord(params, text)
 
   if (!conn) {
     await emitMessageCreated(
@@ -1400,6 +1529,7 @@ async function sendBotReply(
   organizationId: string,
   conversationId: string,
   text: string,
+  retryAfter?: Date,
 ): Promise<void> {
   if (!text.trim()) {
     throw new Error('Bot attempted to send an empty reply')
@@ -1439,6 +1569,7 @@ async function sendBotReply(
     to,
     text,
     senderType: 'BOT',
+    retryAfter,
   })
 
   if (!result.ok) {

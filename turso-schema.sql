@@ -132,6 +132,7 @@ CREATE TABLE "Complaint" (
     "organizationId" TEXT NOT NULL,
     "customerId" TEXT NOT NULL,
     "conversationId" TEXT,
+    "sourceMessageId" TEXT,
     "title" TEXT NOT NULL,
     "description" TEXT,
     "categoryId" TEXT,
@@ -514,6 +515,9 @@ CREATE INDEX "Message_whatsappMessageId_idx" ON "Message"("whatsappMessageId");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "Complaint_ticketNumber_key" ON "Complaint"("ticketNumber");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "Complaint_sourceMessageId_key" ON "Complaint"("sourceMessageId");
 
 -- CreateIndex
 CREATE INDEX "Complaint_organizationId_idx" ON "Complaint"("organizationId");

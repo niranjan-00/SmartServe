@@ -15,12 +15,24 @@ export interface BotReply {
 interface BotContext {
   description?: string
   pendingTicket?: string
+  /**
+   * The last inbound WhatsApp message this conversation answered and the exact
+   * reply produced for it. A retry of the same inbound message returns this
+   * stored reply instead of running the state machine a second time.
+   */
+  last?: { id: string; text: string }
+  /** Kind of the previous automated reply, used to avoid repeating generic text. */
+  lastKind?: string
 }
 
 type BotFlow =
   | 'IDLE'
   | 'COLLECTING_LOCATION'
+  | 'CONFIRMING'
   | 'FEEDBACK_RATING'
+
+/** Complaint locations are stored in Location.name; keep them short. */
+const MAX_LOCATION_LENGTH = 100
 
 interface CustomerMessageParams {
   organizationId: string
@@ -124,6 +136,16 @@ function parseContext(raw: string | null): BotContext {
         typeof parsed.pendingTicket === 'string'
           ? parsed.pendingTicket
           : undefined,
+      last:
+        parsed.last &&
+        typeof parsed.last.id === 'string' &&
+        typeof parsed.last.text === 'string'
+          ? { id: parsed.last.id, text: parsed.last.text }
+          : undefined,
+      lastKind:
+        typeof parsed.lastKind === 'string'
+          ? parsed.lastKind
+          : undefined,
     }
   } catch {
     return {}
@@ -159,7 +181,7 @@ function formatName(name: string | null): string {
 function isGreeting(text: string): boolean {
   const normalized = normalizeText(text)
 
-  return /^(hi+|hello+|hey+|hlo+|namaste|good morning|good afternoon|good evening|good day)[!.,\s]*$/i.test(
+  return /^(hi+|hello+|hey+|hlo+|helo+|hii+|namaste|good morning|good afternoon|good evening|good day)(\s+(there|team|sir|madam|ma'am|all|everyone|support|smartserve))?[!.,\s]*$/i.test(
     normalized,
   )
 }
@@ -307,7 +329,61 @@ function isComplaintIntent(text: string): boolean {
     /\bcomplaint regarding\b/,
   ]
 
-  return patterns.some((pattern) => pattern.test(normalized))
+  if (patterns.some((pattern) => pattern.test(normalized))) return true
+
+  // Subject + problem heuristic. Catches natural phrasing that the fixed list
+  // above misses ("AC is not cooling", "lift stuck", "wifi down", "tap leaking").
+  // Both a facility/service noun AND a problem word are required, so ordinary
+  // messages such as "what is the water timing" or "thanks for the lift" do not match.
+  const subject =
+    /\b(water|power|electricity|current|light|lights|lamp|fan|ac|a\/c|air ?conditioner|wi-?fi|internet|network|signal|lift|elevator|tap|taps|toilet|washroom|bathroom|drain|drainage|geyser|heater|gas|door|window|lock|gate|projector|printer|computer|lab|canteen|food|mess|parking|garbage|waste|sewage|pipe|socket|switch|bulb|tube ?light|cctv|bed|mattress|room|hostel|classroom)\b/
+  const problem =
+    /\b(not|no|never|without|broken|break|broke|leak|leaks|leaking|stuck|dead|fail|failed|failure|failing|problem|issue|down|blocked|block|overflow|overflowing|dirty|smell|stink|noise|noisy|low|slow|cut|off|damaged|damage|fault|faulty|jam|jammed|burnt|burned|sparking|flicker|flickering|missing|stopped|stop|unavailable|late|delay|delayed)\b/
+
+  return subject.test(normalized) && problem.test(normalized)
+}
+
+/**
+ * A how-to question about the service ("How do I register a complaint?") is not
+ * itself a complaint and must not open a ticket flow.
+ */
+function isHowToQuestion(text: string): boolean {
+  const normalized = normalizeText(text)
+
+  return (
+    /^(how|what|where|when|can i|could i|do you|is it possible|may i)\b/.test(normalized) &&
+    /\b(complaint|complain|report|register|raise|ticket|status|track|feedback|rate)\b/.test(normalized) &&
+    /(\?|\bhow\b|\bwhat\b)/.test(normalized)
+  )
+}
+
+/** Short affirmative / negative answers used by the confirmation step. */
+function isYes(text: string): boolean {
+  return /^(y|yes|yeah|yep|yup|ok|okay|sure|please do|register|register it|go ahead|confirm)[!.,\s]*$/i.test(
+    normalizeText(text),
+  )
+}
+
+function isNo(text: string): boolean {
+  return /^(n|no|nope|nah|not now|no thanks|dont|don't)[!.,\s]*$/i.test(
+    normalizeText(text),
+  )
+}
+
+/**
+ * Does this message look like a place ("Block A, Room 102", "2nd floor hostel")?
+ * Used while we are waiting for a location, so a reply that also contains a
+ * problem word is still accepted as the location.
+ */
+function looksLikeLocation(text: string): boolean {
+  const normalized = normalizeText(text)
+
+  return (
+    /\b(block|room|floor|building|bldg|hostel|wing|tower|flat|apartment|apt|office|hall|lab|library|canteen|campus|gate|parking|cafeteria|ward|lobby|reception|corridor|basement|terrace|cabin|bay|sector|lane|street|road|colony|nagar|layout|stage)\b/.test(
+      normalized,
+    ) ||
+    /\b\d{1,4}[a-z]?\b/.test(normalized) && normalized.split(' ').length <= 6
+  )
 }
 
 /**
@@ -371,7 +447,58 @@ async function updateBotState(
 // MAIN MESSAGE HANDLER
 // -----------------------------------------------------------------------------
 
+/**
+ * Public entry point. Idempotent per inbound WhatsApp message: if this exact
+ * message was already answered, the stored reply is returned and the state
+ * machine is NOT run again (so retries cannot create a second ticket or a
+ * different reply).
+ */
 export async function handleCustomerMessage(
+  params: CustomerMessageParams,
+): Promise<BotReply> {
+  const id = params.whatsappMessageId?.trim() || null
+
+  if (id) {
+    const existing = await db.botState.findUnique({
+      where: { conversationId: params.conversationId },
+      select: { context: true, organizationId: true, customerId: true },
+    })
+    if (
+      existing &&
+      existing.organizationId === params.organizationId &&
+      existing.customerId === params.customerId
+    ) {
+      const last = parseContext(existing.context).last
+      if (last?.id === id) return { text: last.text }
+    }
+  }
+
+  const reply = await processCustomerMessage(params)
+  if (id) await rememberReply(params.conversationId, id, reply.text)
+  return reply
+}
+
+/** Persist the reply for an inbound message id inside the bot state context. */
+async function rememberReply(
+  conversationId: string,
+  inboundId: string,
+  text: string,
+  kind?: string,
+): Promise<void> {
+  const row = await db.botState.findUnique({
+    where: { conversationId },
+    select: { context: true },
+  })
+  const ctx = parseContext(row?.context ?? null)
+  ctx.last = { id: inboundId, text }
+  ctx.lastKind = kind ?? ctx.lastKind
+  await db.botState.updateMany({
+    where: { conversationId },
+    data: { context: JSON.stringify(ctx) },
+  })
+}
+
+async function processCustomerMessage(
   params: CustomerMessageParams,
 ): Promise<BotReply> {
   const {
@@ -496,6 +623,10 @@ Thank you for contacting SmartServe.`,
       /^track\b/i.test(trimmed)
     ) {
       if (!statusMatch?.[1]) {
+        // Bare "STATUS": show the customer's most recent tickets.
+        if (/^(status|check status|track)[!.\s]*$/i.test(trimmed)) {
+          return handleStatusLookup(organizationId, customerId)
+        }
         return {
           text: `Please provide your ticket number to check its status.
 
@@ -567,7 +698,7 @@ Send CANCEL if you want to stop.`,
 
       // The customer may change or add to the issue description.
       // Do not mistakenly treat a new complaint as a location.
-      if (isIssueUpdate(trimmed)) {
+      if (isIssueUpdate(trimmed) && !looksLikeLocation(trimmed)) {
         await updateBotState(
           conversationId,
           'COLLECTING_LOCATION',
@@ -597,9 +728,9 @@ Please share the building, block, room or area where the issue is occurring.`,
         }
       }
 
-      if (trimmed.length < 2 || trimmed.length > 250) {
+      if (trimmed.length < 2 || trimmed.length > MAX_LOCATION_LENGTH) {
         return {
-          text: 'Please provide a valid location between 2 and 250 characters.',
+          text: `Please provide a valid location between 2 and ${MAX_LOCATION_LENGTH} characters (for example: Block A, Room 102).`,
         }
       }
 
@@ -613,6 +744,27 @@ Please share the building, block, room or area where the issue is occurring.`,
         location: trimmed,
         sourceMessageId: whatsappMessageId,
       })
+    }
+
+    // -------------------------------------------------------------------------
+    // 5b. CONFIRMATION: "Did you want to report this?"
+    // -------------------------------------------------------------------------
+
+    if (flow === 'CONFIRMING') {
+      if (isYes(trimmed)) {
+        await updateBotState(conversationId, 'COLLECTING_LOCATION', {
+          description: context.description || 'Customer-reported issue',
+        })
+        return { text: LOCATION_PROMPT }
+      }
+      if (isNo(trimmed)) {
+        await updateBotState(conversationId, 'IDLE', null)
+        return {
+          text: 'No problem. Send HELP to see what I can do, or describe an issue whenever you need to report one.',
+        }
+      }
+      // Anything else: forget the offer and handle the message normally.
+      await updateBotState(conversationId, 'IDLE', null)
     }
 
     // -------------------------------------------------------------------------
@@ -679,6 +831,10 @@ Please describe your issue if you need to register a complaint.`,
     // 9. COMPLAINT DETECTION
     // -------------------------------------------------------------------------
 
+    if (isHowToQuestion(trimmed)) {
+      return { text: HELP_MESSAGE }
+    }
+
     if (isComplaintIntent(trimmed)) {
       await updateBotState(
         conversationId,
@@ -706,19 +862,36 @@ ${LOCATION_PROMPT}`,
     // -------------------------------------------------------------------------
 
     // General messages must not automatically create complaints.
+    // Longer free text may be an issue our keywords missed: offer to register
+    // it instead of repeating the generic menu.
+    const wordCount = trimmed.split(/\s+/).length
+    if (wordCount >= 4 && !trimmed.endsWith('?')) {
+      await updateBotState(conversationId, 'CONFIRMING', {
+        description: trimmed,
+        lastKind: 'OFFER',
+      })
+      return {
+        text: `Would you like to register this as a complaint?\n\n"${trimmed.slice(0, 200)}"\n\nReply YES to register it, or NO to ignore. Send HELP to see all options.`,
+      }
+    }
+
+    // Do not repeat the same generic text on consecutive unknown messages.
+    if (context.lastKind === 'GENERAL') {
+      return {
+        text: "I'm sorry, I didn't understand that. Describe the issue you want to report (for example: \"water supply is not working\"), send STATUS to see your tickets, or HELP for all options.",
+      }
+    }
+    await updateBotState(conversationId, 'IDLE', { lastKind: 'GENERAL' })
     return {
       text: GENERAL_MESSAGE,
     }
   } catch (error) {
-    log.error(
-      {
-        error,
-        organizationId,
-        conversationId,
-        customerId,
-      },
-      'WhatsApp bot message processing failed',
-    )
+    log.error('whatsapp.bot_message_failed', {
+      error: error instanceof Error ? error.message : String(error),
+      organizationId,
+      conversationId,
+      customerId,
+    })
 
     // Let the inbound processor know this message was not completed.
     // Returning a friendly string here would make the caller mark it successful.
@@ -770,6 +943,15 @@ async function createTicketFromBot(params: {
       },
     )
 
+    // The service may return a row without relations (retry recovery paths).
+    const details = await db.complaint.findUnique({
+      where: { id: complaint.id },
+      select: {
+        category: { select: { name: true } },
+        location: { select: { name: true } },
+      },
+    })
+
     const priorityLabel =
       complaint.priority.charAt(0) +
       complaint.priority.slice(1).toLowerCase()
@@ -780,9 +962,9 @@ async function createTicketFromBot(params: {
 Thank you for reporting the issue.
 
 🎫 Ticket Number: ${complaint.ticketNumber}
-📂 Category: ${complaint.category?.name || 'General'}
+📂 Category: ${details?.category?.name || 'General'}
 🚨 Priority: ${priorityLabel}
-📍 Location: ${location}
+📍 Location: ${details?.location?.name || location}
 
 You can check the complaint status at any time by sending:
 
@@ -791,14 +973,11 @@ STATUS ${complaint.ticketNumber}
 Thank you for contacting SmartServe. Our team will review your complaint.`,
     }
   } catch (error) {
-    log.error(
-      {
-        error,
-        conversationId,
-        customerId,
-      },
-      'Failed to create complaint from WhatsApp bot',
-    )
+    log.error('whatsapp.bot_ticket_creation_failed', {
+      error: error instanceof Error ? error.message : String(error),
+      conversationId,
+      customerId,
+    })
 
     // Preserve the description and location so a retry can continue the flow.
     // The caller must treat this as failed processing and retry safely.
@@ -844,6 +1023,8 @@ async function handleStatusLookup(
       resolvedAt: true,
       slaDueAt: true,
       createdAt: true,
+      category: { select: { name: true } },
+      location: { select: { name: true } },
       assignee: {
         select: {
           name: true,
@@ -877,6 +1058,10 @@ If you are experiencing an issue, describe it and we will help you register a co
 📝 Issue: ${complaint.title}
 📌 Status: ${statusLabel}
 🚨 Priority: ${priorityLabel}${
+      complaint.category?.name ? `\n📂 Category: ${complaint.category.name}` : ''
+    }${
+      complaint.location?.name ? `\n📍 Location: ${complaint.location.name}` : ''
+    }${
       complaint.assignee?.name
         ? `\n👤 Assigned to: ${complaint.assignee.name}`
         : ''
@@ -910,7 +1095,7 @@ async function handleRating(
   }
 
   try {
-    const { feedbackService } = await import(
+    const feedbackService = await import(
       '@/server/services/feedback-service'
     )
 
@@ -939,14 +1124,11 @@ Your feedback has been recorded successfully.
 We appreciate your time and value your feedback. It helps us improve SmartServe services.`,
     }
   } catch (error) {
-    log.error(
-      {
-        error,
-        ticketNumber,
-        customerId,
-      },
-      'Failed to submit WhatsApp feedback',
-    )
+    log.error('whatsapp.bot_feedback_failed', {
+      error: error instanceof Error ? error.message : String(error),
+      ticketNumber,
+      customerId,
+    })
 
     throw error
   }
@@ -1051,6 +1233,54 @@ Please explain what assistance you need regarding this document.`
   return `Thank you for sharing your attachment.
 
 Please describe how we can assist you.`
+}
+
+// -----------------------------------------------------------------------------
+// ATTACHMENTS WITHOUT TEXT
+// -----------------------------------------------------------------------------
+
+/**
+ * Contextual reply for a photo / document / voice note / unsupported message
+ * that carries no text. Returns null when no reply should be sent (the same
+ * acknowledgement was already sent a moment ago, so we do not spam).
+ */
+export async function handleCustomerAttachment(params: {
+  organizationId: string
+  conversationId: string
+  customerId: string
+  messageType: string
+  whatsappMessageId?: string | null
+  unsupported?: boolean
+}): Promise<BotReply | null> {
+  const id = params.whatsappMessageId?.trim() || null
+  const state = await getOrCreateBotState(params)
+  if (state.organizationId !== params.organizationId || state.customerId !== params.customerId) {
+    throw new Error('WhatsApp bot state ownership mismatch')
+  }
+  const context = parseContext(state.context)
+  if (id && context.last?.id === id) return { text: context.last.text }
+
+  let text: string
+  if (params.unsupported) {
+    text = 'Sorry, I cannot read that type of message. Please type your message as text.'
+  } else if (state.flow === 'COLLECTING_LOCATION') {
+    text = `Thank you, we have received your attachment.\n\nWe still need the location of the issue "${context.description || 'you reported'}". Please type the building, block or room (for example: Block A, Room 102).`
+  } else {
+    text = getMediaAcknowledgement(params.messageType)
+  }
+
+  // Skip if the previous automated reply in this conversation was identical, recently.
+  const lastBot = await db.message.findFirst({
+    where: { conversationId: params.conversationId, direction: 'OUTBOUND', senderType: 'BOT' },
+    orderBy: { createdAt: 'desc' },
+    select: { content: true, createdAt: true },
+  })
+  if (lastBot?.content === text && Date.now() - lastBot.createdAt.getTime() < 2 * 60 * 1000) {
+    return null
+  }
+
+  if (id) await rememberReply(params.conversationId, id, text)
+  return { text }
 }
 
 // -----------------------------------------------------------------------------

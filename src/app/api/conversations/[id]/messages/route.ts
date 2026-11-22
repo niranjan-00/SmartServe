@@ -13,7 +13,8 @@ export const GET = withApi<{ id: string }>(async (_req, { params }) => {
     where: { id: params.id, organizationId: ctx.organizationId },
     include: {
       customer: { select: { id: true, name: true, phoneNumber: true } },
-      messages: { orderBy: { createdAt: 'asc' }, take: 300 },
+      // Newest 300 (reversed below to chronological); `id` breaks same-second ties.
+      messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 300 },
       whatsapp: { select: { displayPhoneNumber: true, status: true } },
       whatsappAccount: { select: { id: true, label: true, phoneNumber: true, status: true } },
     },
@@ -32,7 +33,10 @@ export const GET = withApi<{ id: string }>(async (_req, { params }) => {
     select: { id: true, ticketNumber: true, title: true, status: true },
   })
 
-  return jsonOk({ conversation: { ...conversation, whatsappAccount }, complaints })
+  return jsonOk({
+    conversation: { ...conversation, messages: [...conversation.messages].reverse(), whatsappAccount },
+    complaints,
+  })
 })
 
 /** Staff reply → sent through the org's WhatsApp connection (spec §29/§52). */
