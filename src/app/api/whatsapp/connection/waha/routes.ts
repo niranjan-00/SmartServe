@@ -202,7 +202,7 @@ export const POST = withApi(async (req) => {
     })
   }
 
-  const provider = new WahaWhatsAppProvider()
+  const provider = new WahaWhatsAppProvider(session)
   const verification = await provider.verifyConnection()
 
   if (!verification.ok) {

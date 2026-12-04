@@ -12,11 +12,13 @@ import { greetingForHour, relativeTime, slaLabel, priorityTone, priorityLabel, i
  * Visual structure mirrors the original SmartServe dashboard exactly.
  */
 
-export function Dashboard({ user, overview, loading, error, onRetry, onSelect, onCreate }: {
+export function Dashboard({ user, overview, loading, error, rangeDays = 7, onRangeChange, onRetry, onSelect, onCreate }: {
   user: { name?: string | null }
   overview: DashboardOverview | null
   loading: boolean
   error: string | null
+  rangeDays?: 7 | 14 | 30
+  onRangeChange?: (days: 7 | 14 | 30) => void
   onRetry: () => void
   onSelect: (id: string) => void
   onCreate: () => void
@@ -46,7 +48,7 @@ export function Dashboard({ user, overview, loading, error, onRetry, onSelect, o
           <p>Here&apos;s what&apos;s happening with your complaints today.</p>
         </div>
         <div className="header-actions">
-          <Button variant="outline"><span className="date-dot" />Last 7 days<ChevronDown data-icon="inline-end" /></Button>
+          <label className="inline-flex items-center gap-2 rounded-md border px-3 h-9 text-sm bg-background"><span className="date-dot" /><select aria-label="Date range" value={rangeDays} onChange={(e) => onRangeChange?.(Number(e.target.value) as 7 | 14 | 30)} className="bg-transparent outline-none cursor-pointer"><option value={7}>Last 7 days</option><option value={14}>Last 14 days</option><option value={30}>Last 30 days</option></select></label>
           <Button onClick={onCreate}><Ticket data-icon="inline-start" />Create complaint</Button>
         </div>
       </div>
@@ -54,7 +56,7 @@ export function Dashboard({ user, overview, loading, error, onRetry, onSelect, o
       <div className="metric-grid">
         <MetricCard label="Complaints today" value={overview ? String(overview.complaintsToday) : '—'} delta={overview?.complaintsToday ? `${overview.complaintsToday} received today` : 'No complaints yet today'} icon={Inbox} color="blue" positive />
         <MetricCard label="Open complaints" value={overview ? String(overview.openComplaints) : '—'} delta={overview ? `${overview.resolvedComplaints} resolved all-time` : '—'} icon={Ticket} color="violet" positive />
-        <MetricCard label="Avg. resolution time" value={overview ? (overview.averageResolutionHours != null ? formatHours(overview.averageResolutionHours) : '—') : '—'} delta={overview?.averageResolutionHours != null ? 'based on resolved tickets' : 'resolves will populate this'} icon={Clock3} color="green" positive />
+        <MetricCard label="Avg. resolution time" value={overview ? (overview.averageResolutionHours != null ? formatHours(overview.averageResolutionHours) : '—') : '—'} delta={overview?.averageResolutionHours != null ? 'based on resolved tickets' : 'resolved tickets will populate this'} icon={Clock3} color="green" positive />
         <MetricCard label="SLA compliance" value={overview ? (overview.slaCompliance != null ? `${Math.round(overview.slaCompliance)}%` : '—') : '—'} delta={overview?.slaCompliance != null ? 'resolved within SLA' : 'no resolved tickets yet'} icon={ShieldCheck} color="amber" positive />
       </div>
 
@@ -106,10 +108,14 @@ function MetricCard({ label, value, delta, icon: Icon, color, positive }: {
 }
 
 function TrendChart({ trend }: { trend: Array<{ day: string; received: number; resolved: number }> }) {
-  const days = trend.length === 7 ? trend : []
-  const labels = days.length > 0
-    ? days.map((d) => new Date(d.day).toLocaleDateString('en-IN', { weekday: 'short' }))
-    : []
+  const days = trend.length >= 2 ? trend : []
+  const labels = days.map((d, i) =>
+    days.length <= 7
+      ? new Date(d.day).toLocaleDateString('en-IN', { weekday: 'short' })
+      : i % Math.ceil(days.length / 7) === 0 || i === days.length - 1
+        ? new Date(d.day).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
+        : '',
+  )
   const maxVal = Math.max(4, ...days.map((d) => Math.max(d.received, d.resolved)))
   const W = 700
   const H = 210

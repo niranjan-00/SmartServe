@@ -43,7 +43,7 @@ export const GET = withApi<{ id: string }>(async (_req, { params }) => {
 export const POST = withApi<{ id: string }>(async (req, { params }) => {
   const ctx = await requireOrganization()
   await requirePermission(ctx, 'complaints:comment')
-  const body = await readJson<{ content: string }>(req, replyMessageSchema)
+  const body = await readJson(req, replyMessageSchema)
 
   const conversation = await db.conversation.findFirst({
     where: { id: params.id, organizationId: ctx.organizationId },

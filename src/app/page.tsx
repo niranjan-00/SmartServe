@@ -115,6 +115,7 @@ export default function Page() {
   // Dashboard data
   const [overview, setOverview] =
     useState<DashboardOverview | null>(null)
+  const [rangeDays, setRangeDays] = useState<7 | 14 | 30>(7)
   const [overviewLoading, setOverviewLoading] = useState(true)
   const [overviewError, setOverviewError] = useState<string | null>(null)
 
@@ -138,7 +139,7 @@ export default function Page() {
     page: 1,
   })
 
-  const notifications = useNotifications(org?.id)
+  const notifications = useNotifications(org?.id ?? null)
 
   // Load organization and workspace context
   const loadContext = useCallback(async () => {
@@ -236,7 +237,7 @@ export default function Page() {
 
     try {
       const data = await api.get<DashboardOverview>(
-        '/api/analytics/overview',
+        `/api/analytics/overview?days=${rangeDays}`,
       )
 
       setOverview(data)
@@ -249,7 +250,7 @@ export default function Page() {
     } finally {
       setOverviewLoading(false)
     }
-  }, [])
+  }, [rangeDays])
 
   // Load complaints with filters and pagination
   const loadComplaintList = useCallback(async () => {
@@ -517,26 +518,30 @@ export default function Page() {
   ) : active === 'Analytics' ? (
     <AnalyticsView overview={overview} />
   ) : active === 'WhatsApp' ? (
-    <WhatsAppView
-      org={org}
-      role={role}
-      onChanged={() => void loadContext()}
-    />
+    org ? (
+      <WhatsAppView
+        org={org}
+        role={role}
+        onChanged={() => void loadContext()}
+      />
+    ) : null
   ) : active === 'Notifications' ? (
     <NotificationsView
       notifications={notifications}
       onOpenComplaint={openDetail}
     />
   ) : active === 'Settings' ? (
-    <SettingsView
-      org={org}
-      role={role}
-      onChanged={() => void loadContext()}
-    />
+    org ? (
+      <SettingsView
+        org={org}
+        role={role}
+        onChanged={() => void loadContext()}
+      />
+    ) : null
   ) : active === 'Profile' ? (
     <ProfileView
       user={{
-        id: session?.user?.id,
+        id: (session?.user as { id?: string } | undefined)?.id,
         name: session?.user?.name,
         email: session?.user?.email,
         image: session?.user?.image,
@@ -551,6 +556,8 @@ export default function Page() {
       overview={overview}
       loading={overviewLoading}
       error={overviewError}
+      rangeDays={rangeDays}
+      onRangeChange={setRangeDays}
       onRetry={() => void loadOverview()}
       onSelect={openDetail}
       onCreate={() => setCreateOpen(true)}

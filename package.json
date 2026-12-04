@@ -116,6 +116,7 @@
     "eslint-config-next": "^16.1.1",
     "tailwindcss": "^4",
     "typescript": "^6.0.3",
+    "vite": "^7.3.8",
     "vitest": "^5.0.3"
   },
   "description": "SmartServe — AI-powered WhatsApp complaint & ticket resolution SaaS",

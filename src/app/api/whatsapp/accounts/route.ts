@@ -18,7 +18,7 @@ export const GET = withApi(async () => {
 export const POST = withApi(async (req) => {
   const ctx = await requireOrganization()
   await requirePermission(ctx, 'whatsapp:manage')
-  const body = await readJson<{ label: string }>(req, whatsappAccountSchema)
+  const body = await readJson(req, whatsappAccountSchema)
   const account = await db.whatsAppAccount.create({
     data: { organizationId: ctx.organizationId, label: body.label, status: 'CONNECTING' },
     select: { id: true, label: true, phoneNumber: true, status: true, lastConnectedAt: true, lastError: true, createdAt: true },

@@ -147,6 +147,7 @@ model WhatsAppConnection {
   // NOT_CONNECTED | CONNECTING | CONNECTED | ERROR | DISCONNECTED
   status               String    @default("CONNECTING")
   statusMessage        String?
+  wahaSessionName      String?   @unique
   lastVerifiedAt       DateTime?
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt

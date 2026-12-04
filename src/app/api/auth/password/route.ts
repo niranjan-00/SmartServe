@@ -22,7 +22,7 @@ import {
   clientIp,
 } from '@/server/rate-limit'
 
-import { recordAudit } from '@/server/audit'
+import { recordAudit, type AuditAction } from '@/server/audit'
 import { sha256Hex } from '@/server/crypto'
 import { createLogger } from '@/server/logger'
 
@@ -213,7 +213,7 @@ If you did not request this reset, ignore this email.
  */
 async function auditPasswordReset(
   userId: string,
-  action: string,
+  action: AuditAction,
 ) {
   try {
     await recordAudit({

@@ -1,3 +1,4 @@
+import type { StaffMetricRow } from '@/lib/api'
 import { db } from '@/lib/db'
 import { OPEN_STATUSES } from '@/lib/types'
 import { computeSlaState } from './sla-service'
@@ -27,11 +28,14 @@ function dayKey(d: Date): string {
   return d.toISOString().slice(0, 10)
 }
 
-export async function getDashboardOverview(organizationId: string): Promise<DashboardOverview> {
+export const DASHBOARD_RANGES = [7, 14, 30] as const
+
+export async function getDashboardOverview(organizationId: string, rangeDays = 7): Promise<DashboardOverview> {
+  const days = (DASHBOARD_RANGES as readonly number[]).includes(rangeDays) ? rangeDays : 7
   const now = new Date()
   const startOfToday = new Date(now)
   startOfToday.setHours(0, 0, 0, 0)
-  const weekAgo = new Date(now.getTime() - 6 * 24 * 3600 * 1000)
+  const weekAgo = new Date(now.getTime() - (days - 1) * 24 * 3600 * 1000)
   weekAgo.setHours(0, 0, 0, 0)
 
   const [
@@ -66,7 +70,8 @@ export async function getDashboardOverview(organizationId: string): Promise<Dash
     }),
     db.feedback.findMany({ where: { organizationId }, select: { rating: true } }),
     db.complaint.findMany({
-      where: { organizationId, createdAt: { gte: weekAgo } },
+      // Include tickets resolved in range even if they were created earlier.
+      where: { organizationId, OR: [{ createdAt: { gte: weekAgo } }, { resolvedAt: { gte: weekAgo } }] },
       select: { createdAt: true, status: true, resolvedAt: true },
     }),
     db.complaint.groupBy({
@@ -120,9 +125,9 @@ export async function getDashboardOverview(organizationId: string): Promise<Dash
   // Customer satisfaction from real Feedback rows (1-5)
   const customerSatisfaction = feedbacks.length > 0 ? feedbacks.reduce((a, b) => a + b.rating, 0) / feedbacks.length : null
 
-  // 7-day trend
+  // Trend over the selected range
   const trend: Array<{ day: string; received: number; resolved: number }> = []
-  for (let i = 6; i >= 0; i--) {
+  for (let i = days - 1; i >= 0; i--) {
     const day = new Date(now.getTime() - i * 24 * 3600 * 1000)
     const key = dayKey(day)
     const received = weekComplaints.filter((c) => dayKey(c.createdAt) === key).length
@@ -170,7 +175,7 @@ export async function getDashboardOverview(organizationId: string): Promise<Dash
   })
   const staffWorkloadOut = staffUsers.map((u) => ({
     userId: u.id,
-    name: u.name,
+    name: u.name ?? 'Unnamed',
     open: staffOpen.find((s) => s.assignedTo === u.id)?._count._all ?? 0,
     resolved: resolvedByStaff.find((s) => s.assignedTo === u.id)?._count._all ?? 0,
   }))
@@ -249,7 +254,7 @@ export async function getStaffMetrics(organizationId: string) {
     },
   })
 
-  const out = []
+  const out: StaffMetricRow[] = []
   for (const member of members) {
     const [assignedTotal, resolvedTotal, openCount, resolvedRecent, feedbackRows, breachedCount] = await Promise.all([
       db.complaint.count({ where: { organizationId, assignedTo: member.userId } }),

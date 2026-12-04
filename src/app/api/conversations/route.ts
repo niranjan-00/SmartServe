@@ -6,7 +6,7 @@ import { requireOrganization } from '@/server/authz'
 /** Conversation list for the Conversations view (spec §52). */
 export const GET = withApi(async (req) => {
   const ctx = await requireOrganization()
-  const { page, pageSize } = readQuery<{ page: number; pageSize: number }>(req, paginationSchema)
+  const { page, pageSize } = readQuery(req, paginationSchema)
   const search = new URL(req.url).searchParams.get('search')?.trim()
 
   const where: Record<string, unknown> = { organizationId: ctx.organizationId }

@@ -118,7 +118,7 @@ export interface DashboardOverview {
   categoryDistribution: Array<{ name: string; count: number }>
   priorityDistribution: Array<{ name: string; count: number }>
   departmentStatistics: Array<{ name: string; total: number; open: number; resolved: number }>
-  staffWorkload: Array<{ userId: string; name: string; open: number; resolved: number }>
+  staffWorkload: Array<{ userId: string; name: string | null; open: number; resolved: number }>
   recentComplaints: Array<ComplaintRow & { category: string | null; department: string | null; assignee: string | null }>
   liveActivity: Array<{ id: string; action: string; description: string; actor: string; createdAt: string }>
 }
@@ -198,4 +198,16 @@ export interface StaffMetricRow {
   averageResolutionHours: number | null
   slaCompliance: number | null
   customerRating: number | null
+}
+
+export interface CustomerListRow {
+  id: string
+  name: string | null
+  phoneNumber: string
+  email: string | null
+  whatsappId: string | null
+  createdAt: string
+  totalTickets: number
+  openTickets: number
+  satisfaction: number | null
 }

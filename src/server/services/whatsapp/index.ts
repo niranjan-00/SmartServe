@@ -345,9 +345,12 @@ export function providerForConnection(conn: {
   phoneNumberId: string
   appSecretEncrypted?: string | null
   statusMessage?: string | null
+  organizationId?: string
+  wahaSessionName?: string | null
 }): WhatsAppProvider {
   if (conn.statusMessage?.startsWith('waha-adapter')) {
-    return new WahaWhatsAppProvider()
+    const sessionName = conn.wahaSessionName || (conn.organizationId ? `smartserve_org_${conn.organizationId}` : '')
+    return new WahaWhatsAppProvider(sessionName)
   }
 
   if (conn.statusMessage?.startsWith('development-adapter')) {

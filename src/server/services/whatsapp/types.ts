@@ -242,7 +242,7 @@ export function extractInboundMessages(
     for (const change of changes) {
       if (!isRecord(change)) continue
 
-      if (change.field !== 'messages') continue
+      if (change.field && change.field !== 'messages') continue
 
       const value = getRecord(change, 'value')
 
@@ -289,15 +289,8 @@ export function extractInboundMessages(
 
           if (messageType.length > 64) continue
 
-          const timestamp = parseTimestamp(item.timestamp)
-
-          if (!timestamp) {
-            log.warn('webhook.invalid_timestamp', {
-              whatsappMessageId: id,
-            })
-
-            continue
-          }
+          // A missing/garbled timestamp must not drop a customer's message.
+          const timestamp = parseTimestamp(item.timestamp) ?? new Date()
 
           const media = getMediaDetails(item, messageType)
 
@@ -357,7 +350,7 @@ export function extractStatusUpdates(
     for (const change of changes) {
       if (!isRecord(change)) continue
 
-      if (change.field !== 'messages') continue
+      if (change.field && change.field !== 'messages') continue
 
       const value = getRecord(change, 'value')
       if (!value) continue

@@ -72,6 +72,7 @@ CREATE TABLE "WhatsAppConnection" (
     "appSecretEncrypted" TEXT,
     "status" TEXT NOT NULL DEFAULT 'CONNECTING',
     "statusMessage" TEXT,
+    "wahaSessionName" TEXT,
     "lastVerifiedAt" DATETIME,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL,

@@ -1,6 +1,17 @@
 
 import { db } from '@/lib/db'
 import { createLogger } from '@/server/logger'
+import {
+  EMERGENCY_ADVISORY,
+  acknowledgementReply,
+  detectExtraIntent,
+  extractLocation,
+  fallbackReply,
+  greetingReply,
+  isEmergency,
+  isHinglishProblem,
+  replyForExtraIntent,
+} from './bot-intents'
 
 const log = createLogger('whatsapp.bot')
 
@@ -330,6 +341,7 @@ function isComplaintIntent(text: string): boolean {
   ]
 
   if (patterns.some((pattern) => pattern.test(normalized))) return true
+  if (isHinglishProblem(text)) return true
 
   // Subject + problem heuristic. Catches natural phrasing that the fixed list
   // above misses ("AC is not cooling", "lift stuck", "wifi down", "tap leaking").
@@ -801,19 +813,8 @@ Please share the building, block, room or area where the issue is occurring.`,
     // -------------------------------------------------------------------------
 
     if (isGreeting(trimmed)) {
-      const name = formatName(customerName)
-
       return {
-        text: `Hello${name ? ` ${name}` : ''}! Welcome to SmartServe.
-
-How may we help you today?
-
-I can assist you with:
-📝 Registering a complaint
-🔍 Checking an existing complaint
-⭐ Submitting feedback
-
-Please describe your issue if you need to register a complaint.`,
+        text: greetingReply(formatName(customerName), `${trimmed}|${conversationId}`),
       }
     }
 
@@ -823,7 +824,7 @@ Please describe your issue if you need to register a complaint.`,
 
     if (isAcknowledgement(trimmed)) {
       return {
-        text: 'Thank you for contacting SmartServe. Please let us know whenever you need assistance. We will be happy to help.',
+        text: acknowledgementReply(`${trimmed}|${conversationId}`),
       }
     }
 
@@ -835,7 +836,34 @@ Please describe your issue if you need to register a complaint.`,
       return { text: HELP_MESSAGE }
     }
 
+    // Answer the customer's actual question (who are you / hours / human / delay...)
+    // instead of a one-size-fits-all menu.
+    const extra = detectExtraIntent(trimmed)
+    if (extra && !isComplaintIntent(trimmed)) {
+      return {
+        text: replyForExtraIntent(extra, `${trimmed}|${conversationId}`, formatName(customerName)),
+      }
+    }
+
     if (isComplaintIntent(trimmed)) {
+      const urgent = isEmergency(trimmed)
+      const advisory = urgent ? `${EMERGENCY_ADVISORY}\n\n` : ''
+
+      // The customer already told us both the problem and the place: create the
+      // ticket right away instead of asking for the location again.
+      const split = extractLocation(trimmed)
+      if (split) {
+        const created = await createTicketFromBot({
+          organizationId,
+          conversationId,
+          customerId,
+          description: trimmed,
+          location: split.location,
+          sourceMessageId: whatsappMessageId,
+        })
+        return { text: `${advisory}${created.text}` }
+      }
+
       await updateBotState(
         conversationId,
         'COLLECTING_LOCATION',
@@ -845,7 +873,7 @@ Please describe your issue if you need to register a complaint.`,
       )
 
       return {
-        text: `Thank you for informing us.
+        text: `${advisory}Thank you for informing us.
 
 We understand that you are experiencing the following issue:
 
@@ -875,15 +903,10 @@ ${LOCATION_PROMPT}`,
       }
     }
 
-    // Do not repeat the same generic text on consecutive unknown messages.
-    if (context.lastKind === 'GENERAL') {
-      return {
-        text: "I'm sorry, I didn't understand that. Describe the issue you want to report (for example: \"water supply is not working\"), send STATUS to see your tickets, or HELP for all options.",
-      }
-    }
+    // Unknown short message: quote it back so the reply is specific, not canned.
     await updateBotState(conversationId, 'IDLE', { lastKind: 'GENERAL' })
     return {
-      text: GENERAL_MESSAGE,
+      text: fallbackReply(trimmed, `${trimmed}|${context.lastKind ?? ''}`),
     }
   } catch (error) {
     log.error('whatsapp.bot_message_failed', {

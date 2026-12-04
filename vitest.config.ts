@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     include: ['tests/unit/**/*.test.ts', 'tests/integration/**/*.test.ts'],
     testTimeout: 30000,
+    exclude: ['SmartServe-main/**', 'node_modules/**'],
     environment: 'node',
   },
   resolve: {
