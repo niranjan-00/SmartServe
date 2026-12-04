@@ -1,7 +1,7 @@
 'use client'
 
-import { useEffect, useState } from 'react'
-import { Bell, CheckCircle2, Clock3, X, UserRound, Bot, Inbox, AlertCircle, Sparkles, Building2, Wifi, ShieldCheck, Ticket } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Bell, CheckCircle2, Clock3, X, UserRound, Bot, Inbox, AlertCircle, Sparkles, Building2, ShieldCheck, Ticket, QrCode, Plus, Smartphone, RefreshCw, Trash2, MessageCircle, CircleCheck, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { api, type OrganizationInfo, type NotificationRow, type MemberRow } from '@/lib/api'
 import { initialsOf, relativeTime, formatDate } from './display'
@@ -386,10 +386,20 @@ function DepartmentSettings({ isAdmin, onChanged }: { isAdmin: boolean; onChange
 }
 
 // ---------------------------------------------------------------------------
-// WhatsApp view (real connection state, spec §54)
+// WhatsApp view — Baileys QR onboarding with multiple numbers per organization
 // ---------------------------------------------------------------------------
 
-type SimState = { ok: boolean; message: string } | null
+type WhatsAppAccountRow = {
+  id: string
+  label: string
+  phoneNumber: string | null
+  status: string
+  lastConnectedAt: string | null
+  lastError: string | null
+  createdAt: string
+  qr?: string | null
+  qrExpiresAt?: number | null
+}
 
 export function WhatsAppView({ org, role, onChanged }: {
   org: OrganizationInfo
@@ -397,54 +407,112 @@ export function WhatsAppView({ org, role, onChanged }: {
   onChanged: () => void
 }) {
   const isAdmin = role === 'ORGANIZATION_ADMIN' || role === 'SUPER_ADMIN'
-  const [connection, setConnection] = useState<{ status: string; mode: string; displayPhoneNumber: string | null; phoneNumberId: string | null; statusMessage: string | null } | null>(null)
-  const [form, setForm] = useState({ wabaId: '', phoneNumberId: '', displayPhoneNumber: '', accessToken: '' })
+  const [accounts, setAccounts] = useState<WhatsAppAccountRow[]>([])
+  const [qrById, setQrById] = useState<Record<string, string | null>>({})
+  const [label, setLabel] = useState('Customer Support')
   const [busy, setBusy] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [simFrom, setSimFrom] = useState('')
-  const [simText, setSimText] = useState('')
-  const [simResult, setSimResult] = useState<SimState>(null)
+  const [worker, setWorker] = useState<{ online: boolean; error?: string } | null>(null)
+  const notifiedConnected = useRef(false)
 
-  const load = () => {
-    api.get<{ connection: { status: string; mode: string; displayPhoneNumber: string | null; phoneNumberId: string | null; statusMessage: string | null } }>('/api/whatsapp/connection')
-      .then((d) => setConnection(d.connection))
-      .catch(() => undefined)
+  async function loadAccounts() {
+    try {
+      const result = await api.get<{ accounts: WhatsAppAccountRow[]; worker?: { online: boolean; error?: string } }>('/api/whatsapp/accounts')
+      setAccounts(result.accounts)
+      setWorker(result.worker ?? null)
+      setError(null)
+      const hasConnected = result.accounts.some((account) => account.status === 'CONNECTED')
+      if (hasConnected && !notifiedConnected.current) {
+        notifiedConnected.current = true
+        onChanged()
+      } else if (!hasConnected) {
+        notifiedConnected.current = false
+      }
+      for (const account of result.accounts) {
+        if (account.status === 'QR_PENDING' || account.status === 'CONNECTING') {
+          try {
+            const qr = await api.get<{ qr: string | null }>(`/api/whatsapp/accounts/${account.id}/qr`)
+            setQrById((current) => ({ ...current, [account.id]: qr.qr }))
+          } catch { /* the QR may not have been generated yet */ }
+        } else if (account.status === 'CONNECTED') {
+          setQrById((current) => ({ ...current, [account.id]: null }))
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load WhatsApp accounts')
+    } finally {
+      setLoading(false)
+    }
   }
-  useEffect(load, [])
 
-  const isConnected = connection?.status === 'CONNECTED'
+  useEffect(() => {
+    void loadAccounts()
+    const timer = setInterval(() => void loadAccounts(), 3500)
+    return () => clearInterval(timer)
+  }, [])
 
-  async function connect() {
+  async function addAccount() {
     setBusy(true)
     setError(null)
     try {
-      await api.post('/api/whatsapp/connection', form)
-      setForm({ wabaId: '', phoneNumberId: '', displayPhoneNumber: '', accessToken: '' })
-      load()
+      await api.post('/api/whatsapp/accounts', { label: label.trim() || 'WhatsApp' })
+      setLabel('')
+      await loadAccounts()
       onChanged()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Connection failed')
+      setError(err instanceof Error ? err.message : 'Could not start WhatsApp connection')
     } finally {
       setBusy(false)
     }
   }
 
-  async function disconnect() {
+  async function removeAccount(id: string) {
+    if (!window.confirm('Remove this WhatsApp number and its saved linked-device session?')) return
     setBusy(true)
-    await api.delete('/api/whatsapp/connection').catch(() => undefined)
-    setBusy(false)
-    load()
-    onChanged()
+    setError(null)
+    try {
+      await api.delete(`/api/whatsapp/accounts/${id}`)
+      setQrById((current) => { const next = { ...current }; delete next[id]; return next })
+      await loadAccounts()
+      onChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove WhatsApp account')
+    } finally {
+      setBusy(false)
+    }
   }
 
-  async function simulate() {
-    setSimResult(null)
+  async function reconnect(id: string) {
+    setBusy(true)
+    setError(null)
     try {
-      await api.post('/api/dev/simulate-message', { from: simFrom, text: simText })
-      setSimResult({ ok: true, message: 'Message injected through the webhook pipeline. Check Conversations & Complaints.' })
+      await api.post(`/api/whatsapp/accounts/${id}/connect`, {})
+      await loadAccounts()
     } catch (err) {
-      setSimResult({ ok: false, message: err instanceof Error ? err.message : 'Simulation failed' })
+      setError(err instanceof Error ? err.message : 'Could not reconnect WhatsApp')
+    } finally {
+      setBusy(false)
     }
+  }
+
+  const connected = accounts.filter((account) => account.status === 'CONNECTED').length
+  const pending = accounts.filter((account) => ['CONNECTING', 'QR_PENDING'].includes(account.status)).length
+
+  function statusLabel(status: string) {
+    if (status === 'CONNECTED') return 'Connected'
+    if (status === 'QR_PENDING') return 'Scan QR code'
+    if (status === 'CONNECTING') return 'Connecting'
+    if (status === 'LOGGED_OUT') return 'Logged out'
+    if (status === 'ERROR') return 'Error'
+    return 'Disconnected'
+  }
+
+  function statusColor(status: string) {
+    if (status === 'CONNECTED') return '#269b70'
+    if (status === 'ERROR' || status === 'LOGGED_OUT') return '#d64b60'
+    if (status === 'QR_PENDING' || status === 'CONNECTING') return '#c58a24'
+    return 'var(--muted-foreground)'
   }
 
   return (
@@ -452,63 +520,97 @@ export function WhatsAppView({ org, role, onChanged }: {
       <div className="page-header">
         <div>
           <div className="eyebrow">Connect / WhatsApp</div>
-          <h1>WhatsApp</h1>
-          <p>Connect your WhatsApp Business number to receive and resolve complaints automatically.</p>
+          <h1>WhatsApp connections</h1>
+          <p>Connect multiple WhatsApp numbers to {org.name}. Each number has its own session and conversations.</p>
         </div>
-        {isAdmin && isConnected && <Button variant="outline" onClick={disconnect} disabled={busy}>Disconnect</Button>}
       </div>
-      <div className="settings-grid" style={{ maxWidth: 980 }}>
+
+      <div className="settings-grid" style={{ maxWidth: 1050 }}>
         <div className="detail-card settings-card">
           <div className="detail-card-title">
-            <div><h3>WhatsApp Business connection</h3><p>Meta WhatsApp Business Cloud API</p></div>
-            <div className="ai-icon"><Wifi size={18} /></div>
+            <div><h3>Your WhatsApp numbers</h3><p>Link a phone using WhatsApp → Linked Devices → Link a Device.</p></div>
+            <div className="ai-icon"><MessageCircle size={18} /></div>
           </div>
-          <div className="settings-rows">
-            <div className="settings-row"><span>Connection status</span><strong style={{ color: isConnected ? '#35966c' : connection?.status === 'ERROR' ? '#d64b60' : 'var(--muted-foreground)' }}>
-              {connection?.status === 'NOT_CONNECTED' ? 'Not connected' : connection?.status === 'CONNECTED' ? 'Connected' : connection?.status === 'CONNECTING' ? 'Connecting…' : connection?.status === 'ERROR' ? 'Error' : connection?.status ?? 'Not connected'}
-            </strong></div>
-            <div className="settings-row"><span>Mode</span><strong>{connection?.mode === 'development' ? 'Development adapter' : 'Meta Cloud API'}</strong></div>
-            <div className="settings-row"><span>Phone number</span><strong>{connection?.displayPhoneNumber ?? 'Add a business number'}</strong></div>
-            <div className="settings-row"><span>Phone number ID</span><strong>{connection?.phoneNumberId ?? '—'}</strong></div>
-            {connection?.statusMessage && (
-              <div className="settings-row"><span>Status detail</span><strong style={{ maxWidth: 340, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={connection.statusMessage}>{connection.statusMessage}</strong></div>
-            )}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10, padding: '10px 0 18px' }}>
+            <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12 }}><div style={{ fontSize: 22, fontWeight: 700 }}>{accounts.length}</div><div style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Total numbers</div></div>
+            <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12 }}><div style={{ fontSize: 22, fontWeight: 700, color: '#269b70' }}>{connected}</div><div style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Connected</div></div>
+            <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12 }}><div style={{ fontSize: 22, fontWeight: 700, color: '#c58a24' }}>{pending}</div><div style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Awaiting scan</div></div>
+          </div>
+
+          {worker && !worker.online && (
+            <div className="auth-error" style={{ marginBottom: 12 }}>
+              The WhatsApp connection service is not running, so numbers cannot connect or receive messages right now.
+              {worker.error ? ` (${worker.error})` : ''} It restarts automatically; if this stays for more than a minute, check the Render logs.
+            </div>
+          )}
+          {loading && <div className="settings-row"><span>Loading WhatsApp accounts…</span></div>}
+          {!loading && accounts.length === 0 && (
+            <div style={{ border: '1px dashed var(--border)', borderRadius: 12, padding: '28px 16px', textAlign: 'center', marginBottom: 14 }}>
+              <div className="ai-icon" style={{ margin: '0 auto 10px' }}><QrCode size={22} /></div>
+              <strong style={{ display: 'block', marginBottom: 5 }}>No WhatsApp numbers connected</strong>
+              <span style={{ fontSize: 12, color: 'var(--muted-foreground)' }}>Add your first number below. You will scan a QR code using the WhatsApp mobile app.</span>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {accounts.map((account) => (
+              <div key={account.id} style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 14 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <div className="ai-icon"><Smartphone size={17} /></div>
+                    <div>
+                      <strong style={{ display: 'block', fontSize: 13 }}>{account.label}</strong>
+                      <span style={{ color: 'var(--muted-foreground)', fontSize: 11 }}>{account.phoneNumber ? `+${account.phoneNumber}` : 'Phone number appears after QR login'}</span>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <span style={{ fontSize: 11, fontWeight: 650, color: statusColor(account.status) }}>{statusLabel(account.status)}</span>
+                    {isAdmin && <button title="Remove number" onClick={() => void removeAccount(account.id)} disabled={busy} style={{ border: 0, background: 'transparent', color: 'var(--muted-foreground)', cursor: 'pointer', padding: 5 }}><Trash2 size={15} /></button>}
+                  </div>
+                </div>
+                {qrById[account.id] && account.status !== 'CONNECTED' && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap', marginTop: 14, padding: 12, borderRadius: 10, background: 'var(--muted)' }}>
+                    <img src={qrById[account.id] || ''} alt={`WhatsApp QR for ${account.label}`} width={190} height={190} style={{ background: '#fff', borderRadius: 8, padding: 8 }} />
+                    <div style={{ flex: 1, minWidth: 180 }}>
+                      <strong style={{ display: 'block', marginBottom: 7, fontSize: 13 }}>Scan to connect</strong>
+                      <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.8, color: 'var(--muted-foreground)' }}>
+                        <li>Open WhatsApp on your phone.</li>
+                        <li>Go to Linked Devices.</li>
+                        <li>Tap Link a Device and scan this QR.</li>
+                      </ol>
+                      <span style={{ display: 'block', fontSize: 10, color: 'var(--muted-foreground)', marginTop: 8 }}>QR codes expire. The screen refreshes automatically while waiting.</span>
+                    </div>
+                  </div>
+                )}
+                {['CONNECTING', 'QR_PENDING'].includes(account.status) && !qrById[account.id] && <div style={{ marginTop: 12, fontSize: 11, color: 'var(--muted-foreground)', display: 'flex', alignItems: 'center', gap: 7 }}><Loader2 size={14} /> Preparing secure WhatsApp session…</div>}
+                {account.status === 'CONNECTED' && <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 6, color: '#269b70', fontSize: 11 }}><CircleCheck size={14} /> This number is ready to receive customer messages.</div>}
+                {account.lastError && <div className="auth-error" style={{ marginTop: 10 }}>{account.lastError}</div>}
+                {isAdmin && account.status !== 'CONNECTED' && <Button size="sm" variant="outline" onClick={() => void reconnect(account.id)} disabled={busy} style={{ marginTop: 10 }}><RefreshCw size={13} /> {['CONNECTING', 'QR_PENDING'].includes(account.status) ? 'Restart connection' : 'Reconnect'}</Button>}
+              </div>
+            ))}
           </div>
 
           {isAdmin && (
-            <div style={{ padding: '18px 0 4px' }}>
-              {!isConnected ? (
-                <>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                    <div className="auth-field"><label>WABA ID</label><input value={form.wabaId} onChange={(e) => setForm({ ...form, wabaId: e.target.value })} placeholder="1024578..." /></div>
-                    <div className="auth-field"><label>Phone number ID</label><input value={form.phoneNumberId} onChange={(e) => setForm({ ...form, phoneNumberId: e.target.value })} placeholder="106540..." /></div>
-                    <div className="auth-field"><label>Display phone number</label><input value={form.displayPhoneNumber} onChange={(e) => setForm({ ...form, displayPhoneNumber: e.target.value })} placeholder="+91 98765 43210" /></div>
-                    <div className="auth-field"><label>Access token</label><input type="password" value={form.accessToken} onChange={(e) => setForm({ ...form, accessToken: e.target.value })} placeholder="EAAG..." /></div>
-                  </div>
-                  {error && <div className="auth-error">{error}</div>}
-                  <Button size="sm" onClick={connect} disabled={busy || !form.wabaId || !form.phoneNumberId || !form.displayPhoneNumber || form.accessToken.length < 8}>
-                    {busy ? 'Connecting…' : 'Connect WhatsApp Business'}
-                  </Button>
-                </>
-              ) : (
-                <span style={{ fontSize: 11, color: 'var(--muted-foreground)' }}>Connected — incoming messages for this number become conversations and complaints automatically.</span>
-              )}
+            <div style={{ borderTop: '1px solid var(--border)', marginTop: 18, paddingTop: 16 }}>
+              <div style={{ display: 'flex', alignItems: 'end', gap: 10, flexWrap: 'wrap' }}>
+                <div className="auth-field" style={{ flex: 1, minWidth: 200 }}><label>New number label</label><input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. Sales, Support, Billing" /></div>
+                <Button size="sm" onClick={() => void addAccount()} disabled={busy || label.trim().length < 2}><Plus size={14} /> {busy ? 'Starting…' : 'Add WhatsApp number'}</Button>
+              </div>
             </div>
           )}
+          {error && <div className="auth-error" style={{ marginTop: 12 }}>{error}</div>}
         </div>
 
         <div className="ai-card settings-help">
-          <div className="ai-card-top"><div className="ai-icon"><Bot size={18} /></div><span>Development adapter</span></div>
-          <h3>Test the full pipeline locally.</h3>
-          <p>Inject a simulated customer message through the real webhook path — customer creation, bot flow, complaint, AI analysis and assignment all run exactly as in production.</p>
-          {isAdmin && connection && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
-              <input value={simFrom} onChange={(e) => setSimFrom(e.target.value)} placeholder="Customer phone (e.g. 919876543210)" style={{ height: 34, border: '1px solid var(--border)', borderRadius: 8, padding: '0 10px', fontSize: 11.5, background: 'var(--card)', color: 'var(--foreground)' }} />
-              <input value={simText} onChange={(e) => setSimText(e.target.value)} placeholder="Message, e.g. The AC in room 204 is not working" style={{ height: 34, border: '1px solid var(--border)', borderRadius: 8, padding: '0 10px', fontSize: 11.5, background: 'var(--card)', color: 'var(--foreground)' }} />
-              <Button size="sm" onClick={simulate} disabled={!simFrom || !simText}>Simulate inbound message</Button>
-              {simResult && <div className={simResult.ok ? 'auth-info' : 'auth-error'} style={{ marginBottom: 0 }}>{simResult.message}</div>}
-            </div>
-          )}
+          <div className="ai-card-top"><div className="ai-icon"><ShieldCheck size={18} /></div><span>Private linked-device sessions</span></div>
+          <h3>Connect without Meta API credentials.</h3>
+          <p>SmartServe uses Baileys to link each WhatsApp account as a companion device. No Meta developer credentials or separate provider dashboard is required.</p>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 14 }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 11 }}><CheckCircle2 size={15} color="#269b70" /> Separate session for every number</div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 11 }}><CheckCircle2 size={15} color="#269b70" /> QR status updates automatically</div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 11 }}><CheckCircle2 size={15} color="#269b70" /> Sessions restored from Turso-backed credentials</div>
+          </div>
+          <p style={{ marginTop: 14, fontSize: 10 }}>Baileys is an unofficial WhatsApp Web integration. Use responsibly and avoid unsolicited or bulk messaging.</p>
         </div>
       </div>
     </div>
@@ -519,7 +621,7 @@ export function WhatsAppView({ org, role, onChanged }: {
 // Profile view (session-backed, spec §43)
 // ---------------------------------------------------------------------------
 
-export function ProfileView({ user, members }: { user: { name?: string | null; email?: string | null; image?: string | null }; members: MemberRow[] }) {
+export function ProfileView({ user, members }: { user: { id?: string; name?: string | null; email?: string | null; image?: string | null }; members: MemberRow[] }) {
   const me = members.find((m) => m.user.id === user.id)
   return (
     <div className="page-content">

@@ -5,6 +5,7 @@ import GitHubProvider from 'next-auth/providers/github'
 import bcrypt from 'bcryptjs'
 import { db } from '@/lib/db'
 import { createLogger } from '@/server/logger'
+import { sessionCookieName, useSecureCookies } from '@/server/session-cookie'
 
 const log = createLogger('auth')
 
@@ -62,12 +63,12 @@ export const authOptions: NextAuthOptions = {
   pages: { signIn: '/login', error: '/login' },
   cookies: {
     sessionToken: {
-      name: process.env.NODE_ENV === 'production' ? '__Secure-next-auth.session-token' : 'next-auth.session-token',
+      name: sessionCookieName(),
       options: {
         httpOnly: true,
         sameSite: 'lax',
         path: '/',
-        secure: process.env.NODE_ENV === 'production',
+        secure: useSecureCookies(),
       },
     },
   },

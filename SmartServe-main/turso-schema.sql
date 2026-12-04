@@ -72,6 +72,7 @@ CREATE TABLE "WhatsAppConnection" (
     "appSecretEncrypted" TEXT,
     "status" TEXT NOT NULL DEFAULT 'CONNECTING',
     "statusMessage" TEXT,
+    "wahaSessionName" TEXT,
     "lastVerifiedAt" DATETIME,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL,
@@ -97,13 +98,15 @@ CREATE TABLE "Conversation" (
     "organizationId" TEXT NOT NULL,
     "customerId" TEXT NOT NULL,
     "whatsappConnectionId" TEXT,
+    "whatsappAccountId" TEXT,
     "status" TEXT NOT NULL DEFAULT 'OPEN',
     "lastMessageAt" DATETIME,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL,
     CONSTRAINT "Conversation_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT "Conversation_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "Customer" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
-    CONSTRAINT "Conversation_whatsappConnectionId_fkey" FOREIGN KEY ("whatsappConnectionId") REFERENCES "WhatsAppConnection" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+    CONSTRAINT "Conversation_whatsappConnectionId_fkey" FOREIGN KEY ("whatsappConnectionId") REFERENCES "WhatsAppConnection" ("id") ON DELETE SET NULL ON UPDATE CASCADE,
+    CONSTRAINT "Conversation_whatsappAccountId_fkey" FOREIGN KEY ("whatsappAccountId") REFERENCES "WhatsAppAccount" ("id") ON DELETE SET NULL ON UPDATE CASCADE
 );
 
 -- CreateTable
@@ -132,6 +135,7 @@ CREATE TABLE "Complaint" (
     "organizationId" TEXT NOT NULL,
     "customerId" TEXT NOT NULL,
     "conversationId" TEXT,
+    "sourceMessageId" TEXT,
     "title" TEXT NOT NULL,
     "description" TEXT,
     "categoryId" TEXT,
@@ -516,6 +520,9 @@ CREATE INDEX "Message_whatsappMessageId_idx" ON "Message"("whatsappMessageId");
 CREATE UNIQUE INDEX "Complaint_ticketNumber_key" ON "Complaint"("ticketNumber");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "Complaint_sourceMessageId_key" ON "Complaint"("sourceMessageId");
+
+-- CreateIndex
 CREATE INDEX "Complaint_organizationId_idx" ON "Complaint"("organizationId");
 
 -- CreateIndex
@@ -668,3 +675,31 @@ CREATE UNIQUE INDEX "PasswordResetToken_tokenHash_key" ON "PasswordResetToken"("
 -- CreateIndex
 CREATE INDEX "PasswordResetToken_userId_idx" ON "PasswordResetToken"("userId");
 
+-- Baileys multi-account tables (also created by prisma/migrations/20261112000000_baileys_multi_account)
+CREATE TABLE IF NOT EXISTS "WhatsAppAccount" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "organizationId" TEXT NOT NULL,
+  "label" TEXT NOT NULL DEFAULT 'WhatsApp',
+  "phoneNumber" TEXT,
+  "status" TEXT NOT NULL DEFAULT 'DISCONNECTED',
+  "credsEncrypted" TEXT,
+  "lastConnectedAt" DATETIME,
+  "lastError" TEXT,
+  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" DATETIME NOT NULL,
+  CONSTRAINT "WhatsAppAccount_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE INDEX IF NOT EXISTS "WhatsAppAccount_organizationId_idx" ON "WhatsAppAccount"("organizationId");
+CREATE INDEX IF NOT EXISTS "WhatsAppAccount_status_idx" ON "WhatsAppAccount"("status");
+
+CREATE TABLE IF NOT EXISTS "WhatsAppAuthKey" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "accountId" TEXT NOT NULL,
+  "keyId" TEXT NOT NULL,
+  "value" TEXT NOT NULL,
+  "updatedAt" DATETIME NOT NULL,
+  CONSTRAINT "WhatsAppAuthKey_accountId_fkey" FOREIGN KEY ("accountId") REFERENCES "WhatsAppAccount" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "WhatsAppAuthKey_accountId_keyId_key" ON "WhatsAppAuthKey"("accountId", "keyId");
+CREATE INDEX IF NOT EXISTS "WhatsAppAuthKey_accountId_idx" ON "WhatsAppAuthKey"("accountId");
+CREATE INDEX IF NOT EXISTS "Conversation_whatsappAccountId_idx" ON "Conversation"("whatsappAccountId");

@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev -p 3000 ",
     "build": "prisma generate && next build ",
-    "start": "NODE_ENV=production bun .next/standalone/server.js 2>&1 | tee server.log",
+    "start": "node scripts/start-with-baileys-worker.mjs",
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -16,13 +16,18 @@
     "db:reset": "prisma migrate reset",
     "realtime": "bun mini-services/realtime-service/index.ts",
     "realtime:dev": "bun --hot mini-services/realtime-service/index.ts",
-    "postinstall": "prisma generate"
+    "postinstall": "prisma generate",
+    "whatsapp:worker": "tsx mini-services/baileys-worker/index.ts",
+    "start:whatsapp-worker": "tsx mini-services/baileys-worker/index.ts",
+    "db:migrate:baileys": "node scripts/apply-turso-baileys-migration.mjs",
+    "db:migrate:turso": "node scripts/apply-turso-baileys-migration.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
+    "@hapi/boom": "^9.1.3",
     "@hookform/resolvers": "^5.1.1",
     "@libsql/client": "^0.18.0",
     "@mdxeditor/editor": "^4.3.2",
@@ -60,6 +65,7 @@
     "@tanstack/react-query": "^5.82.0",
     "@tanstack/react-table": "^8.21.3",
     "@types/react": "^19.3.0",
+    "@whiskeysockets/baileys": "^6.7.24",
     "bcryptjs": "^3.0.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -74,7 +80,9 @@
     "next-auth": "^4.24.11",
     "next-intl": "^4.3.4",
     "next-themes": "^0.4.6",
+    "pino": "^9.7.0",
     "prisma": "6.19.3",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-day-picker": "^9.8.0",
     "react-dom": "^19.0.0",
@@ -90,8 +98,8 @@
     "sonner": "^2.0.6",
     "tailwind-merge": "^3.3.1",
     "tailwindcss-animate": "^1.0.7",
+    "tsx": "^4.20.3",
     "tw-animate-css": "^1.4.0",
-    "typescript": "^7.0.2",
     "uuid": "^11.1.0",
     "vaul": "^1.1.2",
     "z-ai-web-dev-sdk": "^0.0.18",
@@ -100,12 +108,19 @@
   },
   "devDependencies": {
     "@types/bcryptjs": "^3.0.0",
+    "@types/node": "^26.6.4",
+    "@types/qrcode": "^1.5.5",
     "@types/react-dom": "^19",
     "bun-types": "^1.3.4",
     "eslint": "^9",
-    "eslint-config-next": "^14.2.35",
+    "eslint-config-next": "^16.1.1",
     "tailwindcss": "^4",
+    "typescript": "^6.0.3",
+    "vite": "^7.3.8",
     "vitest": "^5.0.3"
   },
-  "description": "SmartServe — AI-powered WhatsApp complaint & ticket resolution SaaS"
+  "description": "SmartServe — AI-powered WhatsApp complaint & ticket resolution SaaS",
+  "engines": {
+    "node": ">=20"
+  }
 }

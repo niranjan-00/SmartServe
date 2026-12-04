@@ -21,6 +21,8 @@ export type AuditAction =
   | 'member.invited'
   | 'member.role_changed'
   | 'member.removed'
+  | 'member.invitation_resent'
+  | 'member.invitation_revoked'
   | 'department.created'
   | 'department.updated'
   | 'department.deleted'

@@ -1,5 +1,6 @@
 import { ApiError, jsonError, jsonOk } from '@/server/errors'
 import { createLogger } from '@/server/logger'
+import type { z } from 'zod'
 
 const log = createLogger('api')
 
@@ -9,18 +10,24 @@ const log = createLogger('api')
  * { ok, data } or { ok, error: { code, message } } (spec §42-44).
  */
 
-interface HandlerParams<P> {
-  params: P
-}
+/**
+ * `withApi<T>` accepts either the params object itself (`{ id: string }`) or a
+ * full context shape (`{ params: { id: string } }`) — both styles are used by routes.
+ */
+type CtxOf<T> = T extends { params: unknown } ? T : { params: T }
+type ParamsOf<T> = T extends { params: infer P } ? P : T
 
-export function withApi<P = unknown>(
-  handler: (req: Request, ctx: HandlerParams<P>) => Promise<Response>,
+export function withApi<T = Record<string, string>>(
+  handler: (req: Request, ctx: CtxOf<T>) => Promise<Response>,
 ) {
-  return async (req: Request, ctx: { params: Promise<P> } | undefined): Promise<Response> => {
+  return async (
+    req: Request,
+    ctx?: { params?: Promise<ParamsOf<T>> | ParamsOf<T> },
+  ): Promise<Response> => {
     const started = Date.now()
     try {
-      const params = ctx?.params ? await ctx.params : ({} as P)
-      const res = await handler(req, { params })
+      const params = ctx?.params ? await ctx.params : ({} as ParamsOf<T>)
+      const res = await handler(req, { params } as CtxOf<T>)
       log.debug('request', { method: req.method, url: new URL(req.url).pathname, ms: Date.now() - started })
       return res
     } catch (error) {
@@ -37,7 +44,13 @@ export function withApi<P = unknown>(
   }
 }
 
-export async function readJson<T>(req: Request, schema: { safeParse: (v: unknown) => { success: boolean; data: T; error?: { issues: unknown[] } } }): Promise<T> {
+function zodIssue(error: unknown, fallbackPath: string) {
+  const issues = ((error as { issues?: unknown[] } | undefined)?.issues ?? []) as unknown[]
+  const first = issues[0] as { path?: (string | number)[]; message?: string } | undefined
+  return { issues, path: first?.path?.join('.') || fallbackPath, message: first?.message || 'validation failed' }
+}
+
+export async function readJson<S extends z.ZodType>(req: Request, schema: S): Promise<z.infer<S>> {
   let body: unknown
   try {
     body = await req.json()
@@ -46,15 +59,13 @@ export async function readJson<T>(req: Request, schema: { safeParse: (v: unknown
   }
   const result = schema.safeParse(body)
   if (!result.success) {
-    const issues = result.error?.issues ?? []
-    const first = issues[0] as { path?: (string | number)[]; message?: string } | undefined
-    const path = first?.path?.join('.') || 'body'
-    throw ApiError.badRequest(`Invalid value for ${path}: ${first?.message || 'validation failed'}`, issues)
+    const { issues, path, message } = zodIssue(result.error, 'body')
+    throw ApiError.badRequest(`Invalid value for ${path}: ${message}`, issues)
   }
   return result.data
 }
 
-export function readQuery<T>(req: Request, schema: { safeParse: (v: unknown) => { success: boolean; data: T; error?: { issues: unknown[] } } }): T {
+export function readQuery<S extends z.ZodType>(req: Request, schema: S): z.infer<S> {
   const url = new URL(req.url)
   const raw: Record<string, string> = {}
   url.searchParams.forEach((v, k) => {
@@ -62,10 +73,8 @@ export function readQuery<T>(req: Request, schema: { safeParse: (v: unknown) => 
   })
   const result = schema.safeParse(raw)
   if (!result.success) {
-    const issues = result.error?.issues ?? []
-    const first = issues[0] as { path?: (string | number)[]; message?: string } | undefined
-    const path = first?.path?.join('.') || 'query'
-    throw ApiError.badRequest(`Invalid query parameter ${path}: ${first?.message || 'validation failed'}`, issues)
+    const { issues, path, message } = zodIssue(result.error, 'query')
+    throw ApiError.badRequest(`Invalid query parameter ${path}: ${message}`, issues)
   }
   return result.data
 }

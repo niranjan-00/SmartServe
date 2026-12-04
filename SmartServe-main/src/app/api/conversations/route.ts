@@ -10,6 +10,8 @@ export const GET = withApi(async (req) => {
   const search = new URL(req.url).searchParams.get('search')?.trim()
 
   const where: Record<string, unknown> = { organizationId: ctx.organizationId }
+  const connectedAccounts = await db.whatsAppAccount.findMany({ where: { organizationId: ctx.organizationId, status: 'CONNECTED' }, select: { id: true, label: true, phoneNumber: true, status: true }, take: 2 })
+  const fallbackAccount = connectedAccounts.length === 1 ? connectedAccounts[0] : null
   if (search) {
     where.customer = { is: { OR: [{ name: { contains: search } }, { phoneNumber: { contains: search } }] } }
   }
@@ -23,9 +25,10 @@ export const GET = withApi(async (req) => {
       take: pageSize,
       include: {
         customer: { select: { id: true, name: true, phoneNumber: true } },
-        messages: { orderBy: { createdAt: 'desc' }, take: 1, select: { content: true, createdAt: true, direction: true } },
+        messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1, select: { content: true, createdAt: true, direction: true } },
         _count: { select: { messages: true } },
         whatsapp: { select: { displayPhoneNumber: true, status: true } },
+        whatsappAccount: { select: { id: true, label: true, phoneNumber: true, status: true } },
       },
     }),
   ])
@@ -38,7 +41,8 @@ export const GET = withApi(async (req) => {
       lastMessage: c.messages[0]?.content ?? null,
       lastMessageAt: c.lastMessageAt,
       messageCount: c._count.messages,
-      connection: c.whatsapp,
+      connection: c.whatsappAccount ?? (fallbackAccount ? fallbackAccount : c.whatsapp),
+      whatsappAccount: c.whatsappAccount ?? fallbackAccount,
     })),
     total,
     page,

@@ -28,7 +28,12 @@ export function useRealtime(organizationId: string | null | undefined, onEvent: 
   useEffect(() => {
     if (!organizationId) return
 
-    const url = process.env.NEXT_PUBLIC_REALTIME_URL || '/?XTransformPort=3030'
+    // Realtime is an optional accelerator. Without a reachable socket server the page
+    // simply falls back to polling (see page.tsx), instead of hammering a URL that 404s.
+    const configured = process.env.NEXT_PUBLIC_REALTIME_URL
+    const isLocal = typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname)
+    const url = configured || (isLocal ? 'http://localhost:3030' : '')
+    if (!url) return
     const socket = io(url, {
       transports: ['websocket', 'polling'],
       reconnection: true,

@@ -1,0 +1,5 @@
+sample_id,complaint_text,expected_category,expected_priority,expected_sentiment,rules_category,rules_priority,llm_category,llm_priority,hybrid_category,hybrid_priority
+SS001,"WiFi is not working in the lab",IT Support,MEDIUM,NEGATIVE,IT Support,MEDIUM,IT Support,MEDIUM,IT Support,MEDIUM
+SS002,"Water pipe is leaking near entrance",Facilities,HIGH,NEGATIVE,Facilities,HIGH,Facilities,HIGH,Facilities,HIGH
+SS003,"I have not received my fee receipt",Finance,MEDIUM,NEUTRAL,Finance,MEDIUM,Finance,MEDIUM,Finance,MEDIUM
+SS004,"There is a fire emergency",Security,CRITICAL,NEGATIVE,Security,CRITICAL,Security,CRITICAL,Security,CRITICAL
